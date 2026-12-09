@@ -68,6 +68,27 @@ async fn no_range_partial_failure_keeps_part_bytes() {
 }
 
 #[tokio::test]
+async fn ranged_eight_mib_matches_hash() {
+    let body = (0..8 * 1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let server = common::TestServer::spawn(body.clone(), "range").await;
+    let (engine, dir) = common::test_engine().await;
+    engine
+        .add_task(&format!("{}/model.bin", server.base))
+        .await
+        .unwrap();
+    let task = common::wait_status(&engine, "completed").await;
+    let saved = fs::read(dir.join("downloads").join(&task.filename)).unwrap();
+    assert_eq!(
+        Sha256::digest(&saved).as_slice(),
+        Sha256::digest(&body).as_slice()
+    );
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn persisted_running_tasks_do_not_block_new_download() {
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)

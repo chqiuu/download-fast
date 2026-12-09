@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use reqwest::header::{IF_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
 use reqwest::StatusCode;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::filename::allocate_paths;
 pub use crate::model::TaskSnapshot;
-use crate::model::{plan_pieces, Task, TaskStatus, MAX_ACTIVE_TASKS};
+use crate::model::{connection_count, plan_pieces, Task, TaskStatus, MAX_ACTIVE_TASKS};
 use crate::probe::{http_client, probe};
 use crate::store::{load_tasks, save_tasks};
 use crate::urlcheck::validate_url;
@@ -67,6 +67,11 @@ struct PieceView {
 
 enum Transfer {
     Done,
+    Cancelled,
+}
+
+enum WorkerExit {
+    Finished,
     Cancelled,
 }
 
@@ -281,9 +286,7 @@ async fn promote(shared: Shared) {
             .tasks
             .iter()
             .filter(|task| {
-                task.status == TaskStatus::Queued
-                    && task.pieces.len() == 1
-                    && state.accept_ranges.contains_key(&task.id)
+                task.status == TaskStatus::Queued && state.accept_ranges.contains_key(&task.id)
             })
             .map(|task| (task.id.clone(), task.created_at_ms))
             .collect();
@@ -325,41 +328,150 @@ async fn run_download(shared: Shared, id: String, accept_ranges: bool, cancel: C
         }
     };
 
-    let mut last_error = String::from("未知错误");
-    for _ in 0..3 {
-        if cancel.is_cancelled() {
-            return;
-        }
-        match transfer(&shared, &id, accept_ranges, &cancel, &file).await {
-            Ok(Transfer::Done) => {
-                if let Err(err) = finish_file(&shared, &id, file).await {
-                    mark_failed(&shared, &id, err).await;
-                    notify_promote(&shared).await;
-                    return;
+    let workers = {
+        let state = shared.lock().await;
+        state
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .map(|task| connection_count(&task.pieces))
+            .unwrap_or(1)
+    };
+    let next = Arc::new(Mutex::new(0usize));
+    let mut joins = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let shared = shared.clone();
+        let id = id.clone();
+        let file = file.clone();
+        let next = next.clone();
+        let cancel = cancel.clone();
+        joins.push(tokio::spawn(async move {
+            download_worker(shared, id, accept_ranges, cancel, file, next).await
+        }));
+    }
+
+    let mut failure = None;
+    let mut cancelled = false;
+    for join in joins {
+        match join.await {
+            Ok(Ok(WorkerExit::Finished)) => {}
+            Ok(Ok(WorkerExit::Cancelled)) => cancelled = true,
+            Ok(Err(err)) => {
+                if failure.is_none() {
+                    failure = Some(err);
                 }
-                mark_completed(&shared, &id).await;
-                notify_promote(&shared).await;
-                return;
             }
-            Ok(Transfer::Cancelled) => return,
-            Err(DlError::Disk(msg)) => {
-                mark_failed(&shared, &id, DlError::Disk(msg)).await;
-                notify_promote(&shared).await;
-                return;
-            }
-            Err(DlError::Net(msg)) => {
-                if cancel.is_cancelled() {
-                    return;
+            Err(err) => {
+                cancel.cancel();
+                if failure.is_none() {
+                    failure = Some(DlError::Net(format!("下载线程异常：{err}")));
                 }
-                last_error = msg;
             }
         }
     }
-    if cancel.is_cancelled() {
+
+    if let Some(err) = failure {
+        mark_failed(&shared, &id, err).await;
+        notify_promote(&shared).await;
         return;
     }
-    mark_failed(&shared, &id, DlError::Net(last_error)).await;
+    if cancelled || cancel.is_cancelled() {
+        return;
+    }
+    if !all_pieces_received(&shared, &id).await {
+        mark_failed(&shared, &id, DlError::Net("分块未全部完成".to_string())).await;
+        notify_promote(&shared).await;
+        return;
+    }
+    if let Err(err) = finish_file(&shared, &id, file).await {
+        mark_failed(&shared, &id, err).await;
+        notify_promote(&shared).await;
+        return;
+    }
+    mark_completed(&shared, &id).await;
     notify_promote(&shared).await;
+}
+
+async fn download_worker(
+    shared: Shared,
+    id: String,
+    accept_ranges: bool,
+    cancel: CancellationToken,
+    file: Arc<Mutex<tokio::fs::File>>,
+    next: Arc<Mutex<usize>>,
+) -> Result<WorkerExit, DlError> {
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(WorkerExit::Cancelled);
+        }
+        let Some(index) = claim_piece(&shared, &id, &next).await else {
+            return Ok(WorkerExit::Finished);
+        };
+        let mut last_error = String::from("未知错误");
+        let mut finished = false;
+        for _ in 0..3 {
+            if cancel.is_cancelled() {
+                return Ok(WorkerExit::Cancelled);
+            }
+            match transfer(&shared, &id, index, accept_ranges, &cancel, &file).await {
+                Ok(Transfer::Done) => {
+                    finished = true;
+                    break;
+                }
+                Ok(Transfer::Cancelled) => return Ok(WorkerExit::Cancelled),
+                Err(err @ DlError::Disk(_)) => {
+                    cancel.cancel();
+                    return Err(err);
+                }
+                Err(DlError::Net(msg)) => {
+                    if cancel.is_cancelled() {
+                        return Ok(WorkerExit::Cancelled);
+                    }
+                    last_error = msg;
+                }
+            }
+        }
+        if !finished {
+            if cancel.is_cancelled() {
+                return Ok(WorkerExit::Cancelled);
+            }
+            cancel.cancel();
+            return Err(DlError::Net(last_error));
+        }
+    }
+}
+
+async fn claim_piece(shared: &Shared, id: &str, next: &Mutex<usize>) -> Option<usize> {
+    let mut cursor = next.lock().await;
+    let state = shared.lock().await;
+    let task = state.tasks.iter().find(|task| task.id == id)?;
+    while *cursor < task.pieces.len() {
+        let index = *cursor;
+        *cursor += 1;
+        let piece = &task.pieces[index];
+        match piece.end {
+            Some(end) if end >= piece.start && piece.received < end - piece.start => {
+                return Some(index);
+            }
+            Some(end) if end < piece.start => return Some(index),
+            None => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn all_pieces_received(shared: &Shared, id: &str) -> bool {
+    let state = shared.lock().await;
+    let Some(task) = state.tasks.iter().find(|task| task.id == id) else {
+        return false;
+    };
+    !task.pieces.is_empty()
+        && task.pieces.iter().all(|piece| match piece.end {
+            Some(end) if end >= piece.start => piece.received == end - piece.start,
+            Some(_) => false,
+            None => true,
+        })
 }
 
 async fn notify_promote(shared: &Shared) {
@@ -391,11 +503,12 @@ async fn open_part(shared: &Shared, id: &str) -> Result<Arc<Mutex<tokio::fs::Fil
 async fn transfer(
     shared: &Shared,
     id: &str,
+    index: usize,
     accept_ranges: bool,
     cancel: &CancellationToken,
     file: &Arc<Mutex<tokio::fs::File>>,
 ) -> Result<Transfer, DlError> {
-    let Some(info) = load_piece(shared, id).await else {
+    let Some(info) = load_piece(shared, id, index).await else {
         return Ok(Transfer::Cancelled);
     };
     if info.status != TaskStatus::Running {
@@ -417,6 +530,7 @@ async fn transfer(
     }
 
     let mut received = info.received;
+    let request_start = info.start + received;
     let ranged = info.end.is_some() && accept_ranges;
     if !ranged {
         let part_len = {
@@ -437,12 +551,11 @@ async fn transfer(
     let client = shared.lock().await.client.clone();
     let mut request = client.get(&info.url);
     if let Some(end) = info.end.filter(|_| ranged) {
-        let first = info.start + received;
         let last = end - 1;
-        if first > last {
+        if request_start > last {
             return Ok(Transfer::Done);
         }
-        request = request.header(RANGE, format!("bytes={first}-{last}"));
+        request = request.header(RANGE, format!("bytes={request_start}-{last}"));
         if let Some(etag) = &info.etag {
             request = request.header(IF_RANGE, etag);
         }
@@ -464,6 +577,14 @@ async fn transfer(
     if ranged {
         if status != StatusCode::PARTIAL_CONTENT {
             return Err(DlError::Net(format!("服务器返回 {}", status.as_u16())));
+        }
+        let range_start = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_range_start);
+        if range_start != Some(request_start) {
+            return Err(DlError::Net("Content-Range 起点与请求不一致".to_string()));
         }
     } else if status != StatusCode::OK {
         return Err(DlError::Net(format!("服务器返回 {}", status.as_u16())));
@@ -511,7 +632,7 @@ async fn transfer(
                 .map_err(|err| DlError::Disk(err.to_string()))?;
         }
         received += bytes.len() as u64;
-        set_received(shared, id, received).await;
+        set_received(shared, id, index, received).await;
     }
 
     if let Some(expected) = expected {
@@ -522,10 +643,10 @@ async fn transfer(
     Ok(Transfer::Done)
 }
 
-async fn load_piece(shared: &Shared, id: &str) -> Option<PieceView> {
+async fn load_piece(shared: &Shared, id: &str, index: usize) -> Option<PieceView> {
     let state = shared.lock().await;
     let task = state.tasks.iter().find(|task| task.id == id)?;
-    let piece = task.pieces.first()?;
+    let piece = task.pieces.get(index)?;
     Some(PieceView {
         url: task.url.clone(),
         start: piece.start,
@@ -536,12 +657,22 @@ async fn load_piece(shared: &Shared, id: &str) -> Option<PieceView> {
     })
 }
 
-async fn set_received(shared: &Shared, id: &str, received: u64) {
+async fn set_received(shared: &Shared, id: &str, index: usize, received: u64) {
     let mut state = shared.lock().await;
     if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
-        if let Some(piece) = task.pieces.first_mut() {
+        if let Some(piece) = task.pieces.get_mut(index) {
             piece.received = received;
         }
+    }
+}
+
+fn content_range_start(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+    let start = rest.split(['-', '/']).next()?.trim();
+    if start.is_empty() || start == "*" {
+        None
+    } else {
+        start.parse().ok()
     }
 }
 
