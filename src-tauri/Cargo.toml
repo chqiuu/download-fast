@@ -1,0 +1,20 @@
+[package]
+name = "download-fast"
+version = "0.1.0"
+edition = "2021"
+description = "粘贴链接即可下载"
+
+[lib]
+name = "download_fast_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+dirs = "6"
+engine = { version = "0.1.0", path = "../engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt", "sync"] }
