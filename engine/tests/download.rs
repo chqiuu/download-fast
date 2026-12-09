@@ -535,3 +535,27 @@ fn stale_running(id: &str, downloads: &std::path::Path, created_at_ms: u64) -> T
         accept_ranges: Some(true),
     }
 }
+
+#[tokio::test]
+async fn running_task_emits_speed() {
+    let body = vec![4u8; 8 * 1024 * 1024];
+    let server = common::TestServer::spawn(body, "slow").await;
+    let (engine, dir) = common::test_engine().await;
+    let mut rx = engine.subscribe();
+    engine.add_task(&format!("{}/speed.bin", server.base)).await.unwrap();
+    let mut saw_speed = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("进度超时")
+            .unwrap();
+        if ev.speed_bps > 0 && ev.status == engine::model::TaskStatus::Running {
+            saw_speed = true;
+            break;
+        }
+    }
+    assert!(saw_speed);
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}

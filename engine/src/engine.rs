@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
 use reqwest::StatusCode;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -28,6 +28,7 @@ pub struct EngineConfig {
 #[derive(Clone)]
 pub struct Engine {
     tx: mpsc::Sender<Cmd>,
+    progress: broadcast::Sender<TaskSnapshot>,
 }
 
 enum Cmd {
@@ -68,6 +69,8 @@ struct State {
     inflight: HashMap<String, Inflight>,
     cmd_tx: mpsc::Sender<Cmd>,
     last_saved: Instant,
+    samples: HashMap<String, VecDeque<(Instant, u64)>>,
+    progress: broadcast::Sender<TaskSnapshot>,
 }
 
 struct Inflight {
@@ -112,6 +115,7 @@ enum DlError {
 
 impl Engine {
     pub fn open(config: EngineConfig) -> Result<Engine, String> {
+        let (progress, _) = broadcast::channel(64);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("download-engine".to_string())
@@ -128,14 +132,20 @@ impl Engine {
                 };
                 rt.block_on(async move {
                     let (cmd_tx, cmd_rx) = mpsc::channel(32);
-                    let state = match State::load(config, cmd_tx.clone()) {
+                    let state = match State::load(config, cmd_tx.clone(), progress.clone()) {
                         Ok(state) => state,
                         Err(err) => {
                             let _ = ready_tx.send(Err(err));
                             return;
                         }
                     };
-                    if ready_tx.send(Ok(Engine { tx: cmd_tx })).is_err() {
+                    if ready_tx
+                        .send(Ok(Engine {
+                            tx: cmd_tx,
+                            progress,
+                        }))
+                        .is_err()
+                    {
                         return;
                     }
                     run_loop(Arc::new(Mutex::new(state)), cmd_rx).await;
@@ -146,6 +156,10 @@ impl Engine {
             Ok(result) => result,
             Err(_) => Err("下载线程已退出".to_string()),
         }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<TaskSnapshot> {
+        self.progress.subscribe()
     }
 
     pub async fn add_task(&self, url: &str) -> Result<TaskSnapshot, String> {
@@ -219,7 +233,11 @@ impl Engine {
 }
 
 impl State {
-    fn load(config: EngineConfig, cmd_tx: mpsc::Sender<Cmd>) -> Result<Self, String> {
+    fn load(
+        config: EngineConfig,
+        cmd_tx: mpsc::Sender<Cmd>,
+        progress: broadcast::Sender<TaskSnapshot>,
+    ) -> Result<Self, String> {
         let tasks = load_tasks(&config.state_path)?;
         Ok(Self {
             tasks,
@@ -233,49 +251,166 @@ impl State {
             inflight: HashMap::new(),
             cmd_tx,
             last_saved: Instant::now(),
+            samples: HashMap::new(),
+            progress,
         })
     }
 }
 
 async fn run_loop(shared: Shared, mut rx: mpsc::Receiver<Cmd>) {
     resume_persisted(shared.clone()).await;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let Some(cmd) = rx.recv().await else {
-            shutdown_state(&shared).await;
-            break;
-        };
-        match cmd {
-            Cmd::Add { url, reply } => {
-                let result = handle_add(&shared, url).await;
-                let _ = reply.send(result);
-            }
-            Cmd::List { reply } => {
-                let snapshots = {
-                    let state = shared.lock().await;
-                    state.tasks.iter().map(snapshot_of).collect()
+        tokio::select! {
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else {
+                    shutdown_state(&shared).await;
+                    break;
                 };
-                let _ = reply.send(snapshots);
+                match cmd {
+                    Cmd::Add { url, reply } => {
+                        let result = handle_add(&shared, url).await;
+                        let _ = reply.send(result);
+                    }
+                    Cmd::List { reply } => {
+                        let snapshots = {
+                            let mut state = shared.lock().await;
+                            snapshots_now(&mut state)
+                        };
+                        let _ = reply.send(snapshots);
+                    }
+                    Cmd::Shutdown { reply } => {
+                        shutdown_state(&shared).await;
+                        let _ = reply.send(());
+                        break;
+                    }
+                    Cmd::Pause { id, reply } => {
+                        let result = handle_pause(&shared, id).await;
+                        let _ = reply.send(result);
+                    }
+                    Cmd::Resume { id, reply } => {
+                        let result = handle_resume(&shared, id).await;
+                        let _ = reply.send(result);
+                    }
+                    Cmd::Remove { id, reply } => {
+                        let result = handle_remove(&shared, id).await;
+                        let _ = reply.send(result);
+                    }
+                    Cmd::Promote => promote(shared.clone()).await,
+                }
             }
-            Cmd::Shutdown { reply } => {
-                shutdown_state(&shared).await;
-                let _ = reply.send(());
-                break;
-            }
-            Cmd::Pause { id, reply } => {
-                let result = handle_pause(&shared, id).await;
-                let _ = reply.send(result);
-            }
-            Cmd::Resume { id, reply } => {
-                let result = handle_resume(&shared, id).await;
-                let _ = reply.send(result);
-            }
-            Cmd::Remove { id, reply } => {
-                let result = handle_remove(&shared, id).await;
-                let _ = reply.send(result);
-            }
-            Cmd::Promote => promote(shared.clone()).await,
+            _ = tick.tick() => publish_running(&shared).await,
         }
     }
+}
+
+fn snapshots_now(state: &mut State) -> Vec<TaskSnapshot> {
+    let now = Instant::now();
+    prune_sample_map(state, now);
+    let speeds: HashMap<String, u64> = state
+        .samples
+        .iter()
+        .map(|(id, window)| (id.clone(), speed_from_samples(window)))
+        .collect();
+    state
+        .tasks
+        .iter()
+        .map(|task| snapshot_of(task, speeds.get(&task.id).copied().unwrap_or(0)))
+        .collect()
+}
+
+async fn publish_running(shared: &Shared) {
+    let (progress, snapshots) = {
+        let mut state = shared.lock().await;
+        let now = Instant::now();
+        let running: Vec<(String, u64)> = state
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Running)
+            .map(|task| (task.id.clone(), task.bytes_received()))
+            .collect();
+        for (id, bytes) in &running {
+            let window = state.samples.entry(id.clone()).or_default();
+            window.push_back((now, *bytes));
+            prune_samples(window, now);
+        }
+        let speeds: HashMap<String, u64> = state
+            .samples
+            .iter()
+            .map(|(id, window)| (id.clone(), speed_from_samples(window)))
+            .collect();
+        let snapshots = state
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Running)
+            .map(|task| snapshot_of(task, speeds.get(&task.id).copied().unwrap_or(0)))
+            .collect::<Vec<_>>();
+        prune_sample_map(&mut state, now);
+        (state.progress.clone(), snapshots)
+    };
+    for snapshot in snapshots {
+        let _ = progress.send(snapshot);
+    }
+}
+
+fn publish_existing(state: &mut State, id: &str) {
+    let now = Instant::now();
+    if let Some(window) = state.samples.get_mut(id) {
+        prune_samples(window, now);
+    }
+    let speed_bps = state
+        .samples
+        .get(id)
+        .map(speed_from_samples)
+        .unwrap_or(0);
+    if state
+        .samples
+        .get(id)
+        .is_some_and(|window| window.is_empty())
+    {
+        state.samples.remove(id);
+    }
+    let snapshot = {
+        let Some(task) = state.tasks.iter().find(|task| task.id == id) else {
+            return;
+        };
+        snapshot_of(task, speed_bps)
+    };
+    let _ = state.progress.send(snapshot);
+}
+
+fn prune_sample_map(state: &mut State, now: Instant) {
+    let live: HashSet<String> = state.tasks.iter().map(|task| task.id.clone()).collect();
+    state.samples.retain(|id, window| {
+        if !live.contains(id) {
+            return false;
+        }
+        prune_samples(window, now);
+        !window.is_empty()
+    });
+}
+
+fn prune_samples(samples: &mut VecDeque<(Instant, u64)>, now: Instant) {
+    let Some(horizon) = now.checked_sub(Duration::from_secs(1)) else {
+        return;
+    };
+    while samples.front().is_some_and(|(at, _)| *at < horizon) {
+        samples.pop_front();
+    }
+}
+
+fn speed_from_samples(samples: &VecDeque<(Instant, u64)>) -> u64 {
+    let (Some(&(start, start_bytes)), Some(&(end, end_bytes))) =
+        (samples.front(), samples.back())
+    else {
+        return 0;
+    };
+    let delta_ms = end.saturating_duration_since(start).as_millis();
+    if delta_ms == 0 {
+        return 0;
+    }
+    end_bytes.saturating_sub(start_bytes).saturating_mul(1000) / delta_ms as u64
 }
 
 async fn shutdown_state(shared: &Shared) {
@@ -337,15 +472,20 @@ async fn handle_add(shared: &Shared, url: String) -> Result<TaskSnapshot, String
 
     promote(shared.clone()).await;
     let state = shared.lock().await;
+    let speed_bps = state
+        .samples
+        .get(&id)
+        .map(speed_from_samples)
+        .unwrap_or(0);
     state
         .tasks
         .iter()
         .find(|task| task.id == id)
-        .map(snapshot_of)
+        .map(|task| snapshot_of(task, speed_bps))
         .ok_or_else(|| "任务创建失败".to_string())
 }
 
-fn snapshot_of(task: &Task) -> TaskSnapshot {
+fn snapshot_of(task: &Task, speed_bps: u64) -> TaskSnapshot {
     TaskSnapshot {
         id: task.id.clone(),
         url: task.url.clone(),
@@ -354,7 +494,7 @@ fn snapshot_of(task: &Task) -> TaskSnapshot {
         error: task.error.clone(),
         total_bytes: task.total_bytes,
         bytes_received: task.bytes_received(),
-        speed_bps: 0,
+        speed_bps,
     }
 }
 
@@ -366,11 +506,12 @@ fn now_ms() -> u64 {
 }
 
 async fn handle_pause(shared: &Shared, id: String) -> Result<(), String> {
-    let done = {
+    let (done, paused_now) = {
         let mut state = shared.lock().await;
         let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) else {
             return Err("任务不存在".to_string());
         };
+        let mut paused_now = false;
         if matches!(task.status, TaskStatus::Running | TaskStatus::Queued) {
             let previous = task.status.clone();
             let previous_error = task.error.clone();
@@ -383,25 +524,33 @@ async fn handle_pause(shared: &Shared, id: String) -> Result<(), String> {
                 }
                 return Err(err);
             }
+            paused_now = true;
         }
-        state.inflight.get_mut(&id).and_then(|job| {
+        let done = state.inflight.get_mut(&id).and_then(|job| {
             job.token.cancel();
             job.done.take()
-        })
+        });
+        (done, paused_now)
     };
     if let Some(done) = done {
         let _ = done.await;
         {
-            let state = shared.lock().await;
-            if state
+            let mut state = shared.lock().await;
+            let still_paused = state
                 .tasks
                 .iter()
-                .any(|task| task.id == id && task.status == TaskStatus::Paused)
-            {
+                .any(|task| task.id == id && task.status == TaskStatus::Paused);
+            if still_paused && paused_now {
+                publish_existing(&mut state, &id);
+            }
+            if still_paused {
                 save_tasks(&state.state_path, &state.tasks)?;
             }
         }
         promote(shared.clone()).await;
+    } else if paused_now {
+        let mut state = shared.lock().await;
+        publish_existing(&mut state, &id);
     }
     Ok(())
 }
@@ -492,6 +641,7 @@ async fn handle_remove(shared: &Shared, id: String) -> Result<(), String> {
     state.accept_ranges.remove(&id);
     state.started.remove(&id);
     state.inflight.remove(&id);
+    state.samples.remove(&id);
     save_tasks(&state.state_path, &state.tasks)?;
     drop(state);
     promote(shared.clone()).await;
@@ -538,6 +688,7 @@ async fn resume_persisted(shared: Shared) {
             return;
         }
         let mut dirty = false;
+        let mut failed_now = Vec::new();
         for (id, result) in probed {
             match result {
                 Ok(found) => {
@@ -565,6 +716,7 @@ async fn resume_persisted(shared: Shared) {
                             task.status = TaskStatus::Failed;
                             task.error = Some(err);
                             dirty = true;
+                            failed_now.push(id);
                         }
                     }
                 }
@@ -572,6 +724,9 @@ async fn resume_persisted(shared: Shared) {
         }
         if dirty {
             let _ = save_tasks(&state.state_path, &state.tasks);
+        }
+        for id in &failed_now {
+            publish_existing(&mut state, id);
         }
         let running_ids: Vec<String> = state
             .tasks
@@ -1152,6 +1307,7 @@ async fn finish_file(
     }
     state.inflight.remove(id);
     let _ = save_tasks(&state.state_path, &state.tasks);
+    publish_existing(&mut state, id);
     Ok(true)
 }
 
@@ -1165,13 +1321,18 @@ async fn mark_failed(shared: &Shared, id: &str, err: DlError) {
     if state.shutting_down.load(Ordering::SeqCst) {
         return;
     }
+    let mut failed_now = false;
     if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
         if task.status != TaskStatus::Running && task.status != TaskStatus::Queued {
             return;
         }
         task.status = TaskStatus::Failed;
         task.error = Some(message);
+        failed_now = true;
     }
     state.inflight.remove(id);
     let _ = save_tasks(&state.state_path, &state.tasks);
+    if failed_now {
+        publish_existing(&mut state, id);
+    }
 }
