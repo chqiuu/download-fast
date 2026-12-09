@@ -343,14 +343,17 @@ async fn handle_pause(shared: &Shared, id: String) -> Result<(), String> {
     };
     if let Some(done) = done {
         let _ = done.await;
-        let state = shared.lock().await;
-        if state
-            .tasks
-            .iter()
-            .any(|task| task.id == id && task.status == TaskStatus::Paused)
         {
-            save_tasks(&state.state_path, &state.tasks)?;
+            let state = shared.lock().await;
+            if state
+                .tasks
+                .iter()
+                .any(|task| task.id == id && task.status == TaskStatus::Paused)
+            {
+                save_tasks(&state.state_path, &state.tasks)?;
+            }
         }
+        promote(shared.clone()).await;
     }
     Ok(())
 }

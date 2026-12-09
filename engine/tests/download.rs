@@ -186,6 +186,75 @@ async fn persisted_running_tasks_do_not_block_new_download() {
     let _ = fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn pause_promotes_queued_task() {
+    let body = (0..8 * 1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let server = common::TestServer::spawn(body.clone(), "slow").await;
+    let (engine, dir) = common::test_engine().await;
+    let mut created = Vec::new();
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        created.push(
+            engine
+                .add_task(&format!("{}/{name}", server.base))
+                .await
+                .unwrap(),
+        );
+    }
+    let queued = created
+        .iter()
+        .find(|task| task.status == TaskStatus::Queued)
+        .expect("第三个任务应排队")
+        .clone();
+    let running: Vec<_> = created
+        .iter()
+        .filter(|task| task.status == TaskStatus::Running)
+        .cloned()
+        .collect();
+    assert_eq!(running.len(), 2, "同时只能有两个任务在下载");
+
+    let before = engine.list_tasks().await;
+    for task in &running {
+        let current = before.iter().find(|item| item.id == task.id).unwrap();
+        assert_eq!(current.status, TaskStatus::Running);
+        assert!(current.bytes_received < body.len() as u64);
+    }
+    assert_eq!(
+        before
+            .iter()
+            .find(|item| item.id == queued.id)
+            .unwrap()
+            .status,
+        TaskStatus::Queued
+    );
+
+    engine.pause_task(&running[0].id).await.unwrap();
+
+    let after = engine.list_tasks().await;
+    let paused = after.iter().find(|item| item.id == running[0].id).unwrap();
+    let sibling = after.iter().find(|item| item.id == running[1].id).unwrap();
+    let promoted = after.iter().find(|item| item.id == queued.id).unwrap();
+    assert_eq!(paused.status, TaskStatus::Paused);
+    assert_eq!(
+        sibling.status,
+        TaskStatus::Running,
+        "另一个下载不应已经自己结束"
+    );
+    assert!(
+        sibling.bytes_received < body.len() as u64,
+        "另一个下载不应已经写完"
+    );
+    assert!(
+        matches!(promoted.status, TaskStatus::Running | TaskStatus::Completed),
+        "暂停后排队任务应立刻开始，实际 {:?}",
+        promoted.status
+    );
+
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn stale_running(id: &str, downloads: &std::path::Path, created_at_ms: u64) -> Task {
     Task {
         id: id.to_string(),
