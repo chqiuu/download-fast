@@ -52,7 +52,7 @@ impl TestServer {
                         "missing" => b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope".to_vec(),
                         "head405" if is_head => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                         "head405" => ranged(&body, range.as_deref()),
-                        "nobody" | "drop-partial" => full(&body, false),
+                        "nobody" | "drop-partial" | "slow-nobody" => full(&body, false),
                         _ => ranged(&body, range.as_deref()),
                     };
                     if is_head {
@@ -60,7 +60,7 @@ impl TestServer {
                             response.truncate(pos + 4);
                         }
                     }
-                    if mode == "slow" {
+                    if mode == "slow" || mode == "slow-nobody" {
                         write_slow(&mut socket, &response).await;
                     } else {
                         let _ = socket.write_all(&response).await;

@@ -30,6 +30,8 @@ pub struct Task {
     pub etag: Option<String>,
     pub created_at_ms: u64,
     pub pieces: Vec<Piece>,
+    #[serde(default)]
+    pub accept_ranges: Option<bool>,
 }
 
 impl Task {

@@ -315,6 +315,85 @@ async fn paused_task_stays_paused_across_open() {
     let _ = fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn no_range_partial_reopen_does_not_send_range() {
+    let body = vec![7u8; 8 * 1024 * 1024];
+    let server = common::TestServer::spawn(body, "slow-nobody").await;
+    let (engine, dir) = common::test_engine().await;
+    let created = engine
+        .add_task(&format!("{}/nobody.bin", server.base))
+        .await
+        .unwrap();
+    common::wait_until(&engine, &created.id, |task| task.bytes_received > 0).await;
+    engine.shutdown().await;
+
+    let engine = Engine::open(EngineConfig {
+        download_dir: dir.join("downloads"),
+        state_path: dir.join("state").join("tasks.json"),
+    })
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let task = loop {
+        if let Some(task) = engine
+            .list_tasks()
+            .await
+            .into_iter()
+            .find(|task| task.id == created.id)
+        {
+            if task.status == TaskStatus::Failed {
+                break task;
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("等待失败超时: {:?}", engine.list_tasks().await);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        task.error.as_deref(),
+        Some("下载失败：已有部分数据且无法续传，已停止重试")
+    );
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn missing_accept_ranges_is_reprobed() {
+    let body = (0..8 * 1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let server = common::TestServer::spawn(body.clone(), "slow").await;
+    let (engine, dir) = common::test_engine().await;
+    let created = engine
+        .add_task(&format!("{}/reprobe.bin", server.base))
+        .await
+        .unwrap();
+    common::wait_until(&engine, &created.id, |task| task.bytes_received > 0).await;
+    engine.shutdown().await;
+
+    let state_path = dir.join("state").join("tasks.json");
+    let text = fs::read_to_string(&state_path).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for task in value.as_array_mut().unwrap() {
+        task.as_object_mut().unwrap().remove("accept_ranges");
+    }
+    fs::write(&state_path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    let engine = Engine::open(EngineConfig {
+        download_dir: dir.join("downloads"),
+        state_path,
+    })
+    .unwrap();
+    let done = common::wait_status(&engine, "completed").await;
+    let saved = fs::read(dir.join("downloads").join(&done.filename)).unwrap();
+    assert_eq!(
+        Sha256::digest(&saved).as_slice(),
+        Sha256::digest(&body).as_slice()
+    );
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn stale_running(id: &str, downloads: &std::path::Path, created_at_ms: u64) -> Task {
     Task {
         id: id.to_string(),
@@ -338,5 +417,6 @@ fn stale_running(id: &str, downloads: &std::path::Path, created_at_ms: u64) -> T
             end: Some(100),
             received: 40,
         }],
+        accept_ranges: Some(true),
     }
 }

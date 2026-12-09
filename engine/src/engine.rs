@@ -300,6 +300,7 @@ async fn handle_add(shared: &Shared, url: String) -> Result<TaskSnapshot, String
             etag: found.etag,
             created_at_ms: now_ms(),
             pieces: plan_pieces(found.total_bytes, found.accept_ranges),
+            accept_ranges: Some(found.accept_ranges),
         };
         state.accept_ranges.insert(id.clone(), found.accept_ranges);
         state.tasks.push(task);
@@ -384,16 +385,46 @@ async fn handle_pause(shared: &Shared, id: String) -> Result<(), String> {
 }
 
 async fn handle_resume(shared: &Shared, id: String) -> Result<(), String> {
-    {
-        let mut state = shared.lock().await;
-        let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) else {
+    let url = {
+        let state = shared.lock().await;
+        let Some(task) = state.tasks.iter().find(|task| task.id == id) else {
             return Err("任务不存在".to_string());
         };
         if task.status != TaskStatus::Paused && task.status != TaskStatus::Failed {
             return Err("当前状态不能继续".to_string());
         }
-        task.status = TaskStatus::Queued;
-        task.error = None;
+        if task.accept_ranges.is_none() {
+            Some(task.url.clone())
+        } else {
+            None
+        }
+    };
+    let probed = if let Some(url) = url {
+        let client = shared.lock().await.client.clone();
+        Some(probe(&client, &url).await?)
+    } else {
+        None
+    };
+    {
+        let mut state = shared.lock().await;
+        let flag = {
+            let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) else {
+                return Err("任务不存在".to_string());
+            };
+            if task.status != TaskStatus::Paused && task.status != TaskStatus::Failed {
+                return Err("当前状态不能继续".to_string());
+            }
+            let flag = probed.as_ref().map(|found| found.accept_ranges);
+            if let Some(flag) = flag {
+                task.accept_ranges = Some(flag);
+            }
+            task.status = TaskStatus::Queued;
+            task.error = None;
+            flag
+        };
+        if let Some(flag) = flag {
+            state.accept_ranges.insert(id.clone(), flag);
+        }
         save_tasks(&state.state_path, &state.tasks)?;
     }
     promote(shared.clone()).await;
@@ -401,22 +432,79 @@ async fn handle_resume(shared: &Shared, id: String) -> Result<(), String> {
 }
 
 async fn resume_persisted(shared: Shared) {
+    let pending = {
+        let mut state = shared.lock().await;
+        if state.cancel.is_cancelled() || state.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let known: Vec<(String, bool)> = state
+            .tasks
+            .iter()
+            .filter_map(|task| task.accept_ranges.map(|flag| (task.id.clone(), flag)))
+            .collect();
+        for (id, flag) in known {
+            state.accept_ranges.insert(id, flag);
+        }
+        state
+            .tasks
+            .iter()
+            .filter(|task| {
+                matches!(task.status, TaskStatus::Running | TaskStatus::Queued)
+                    && task.accept_ranges.is_none()
+            })
+            .map(|task| (task.id.clone(), task.url.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let client = shared.lock().await.client.clone();
+    let mut probed = Vec::with_capacity(pending.len());
+    for (id, url) in pending {
+        if shared.lock().await.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        probed.push((id, probe(&client, &url).await));
+    }
+
     let starts = {
         let mut state = shared.lock().await;
         if state.cancel.is_cancelled() || state.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        let inferred: Vec<(String, bool)> = state
-            .tasks
-            .iter()
-            .filter(|task| {
-                matches!(task.status, TaskStatus::Running | TaskStatus::Queued)
-                    && !state.accept_ranges.contains_key(&task.id)
-            })
-            .map(|task| (task.id.clone(), persisted_accept_ranges(task)))
-            .collect();
-        for (id, accept_ranges) in inferred {
-            state.accept_ranges.insert(id, accept_ranges);
+        let mut dirty = false;
+        for (id, result) in probed {
+            match result {
+                Ok(found) => {
+                    let flag = found.accept_ranges;
+                    let still_open = state
+                        .tasks
+                        .iter_mut()
+                        .find(|task| task.id == id)
+                        .is_some_and(|task| {
+                            if matches!(task.status, TaskStatus::Running | TaskStatus::Queued) {
+                                task.accept_ranges = Some(flag);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if still_open {
+                        state.accept_ranges.insert(id, flag);
+                        dirty = true;
+                    }
+                }
+                Err(err) => {
+                    if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+                        if matches!(task.status, TaskStatus::Running | TaskStatus::Queued) {
+                            task.status = TaskStatus::Failed;
+                            task.error = Some(err);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        if dirty {
+            let _ = save_tasks(&state.state_path, &state.tasks);
         }
         let running_ids: Vec<String> = state
             .tasks
@@ -434,14 +522,6 @@ async fn resume_persisted(shared: Shared) {
     };
     launch_all(shared.clone(), starts);
     promote(shared).await;
-}
-
-fn persisted_accept_ranges(task: &Task) -> bool {
-    task.pieces.len() > 1
-        || task
-            .pieces
-            .iter()
-            .any(|piece| piece.start > 0 || (piece.received > 0 && piece.end.is_some()))
 }
 
 fn arm_task(state: &mut State, id: &str, set_running: bool) -> Option<Start> {

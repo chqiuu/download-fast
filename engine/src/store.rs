@@ -60,7 +60,12 @@ mod tests {
             total_bytes: Some(10),
             etag: Some("\"abc\"".into()),
             created_at_ms: 1,
-            pieces: vec![Piece { start: 0, end: Some(10), received: 4 }],
+            pieces: vec![Piece {
+                start: 0,
+                end: Some(10),
+                received: 4,
+            }],
+            accept_ranges: Some(true),
         }
     }
 
