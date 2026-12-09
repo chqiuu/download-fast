@@ -1,9 +1,11 @@
 mod common;
 
-#[allow(unused_imports)]
 use engine::engine::{Engine, EngineConfig};
+use engine::model::{Piece, Task, TaskStatus};
+use engine::store::save_tasks;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::test]
 async fn ftp_does_not_create_a_task() {
@@ -39,4 +41,119 @@ async fn no_range_download_matches_hash() {
         .exists());
     engine.shutdown().await;
     let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn no_range_partial_failure_keeps_part_bytes() {
+    let body = vec![7u8; 8192];
+    let keep = (body.len() / 2) as u64;
+    let server = common::TestServer::spawn(body, "drop-partial").await;
+    let (engine, dir) = common::test_engine().await;
+    engine
+        .add_task(&format!("{}/file.bin", server.base))
+        .await
+        .unwrap();
+    let task = common::wait_status(&engine, "failed").await;
+    let err = task.error.expect("失败原因");
+    assert!(err.starts_with("下载失败："), "{err}");
+    let part = dir
+        .join("downloads")
+        .join(format!("{}.part", task.filename));
+    let len = fs::metadata(&part).expect("part file").len();
+    assert_eq!(len, keep);
+    assert_eq!(task.bytes_received, keep);
+    assert!(!dir.join("downloads").join(&task.filename).exists());
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn persisted_running_tasks_do_not_block_new_download() {
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("download-fast-run-{n}"));
+    let downloads = dir.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(dir.join("state")).unwrap();
+    let state_path = dir.join("state").join("tasks.json");
+    save_tasks(
+        &state_path,
+        &[
+            stale_running("stale-1", &downloads, 1),
+            stale_running("stale-2", &downloads, 2),
+        ],
+    )
+    .unwrap();
+
+    let engine = Engine::open(EngineConfig {
+        download_dir: downloads.clone(),
+        state_path,
+    })
+    .unwrap();
+    let server = common::TestServer::spawn(vec![9u8; 1024], "nobody").await;
+    let created = engine
+        .add_task(&format!("{}/fresh.bin", server.base))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let new_task = loop {
+        let task = engine
+            .list_tasks()
+            .await
+            .into_iter()
+            .find(|task| task.id == created.id);
+        if let Some(task) = task {
+            if matches!(task.status, TaskStatus::Running | TaskStatus::Completed) {
+                break task;
+            }
+            if task.status == TaskStatus::Failed {
+                panic!("新任务失败: {:?}", task.error);
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("新任务没有启动: {:?}", engine.list_tasks().await);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+
+    let tasks = engine.list_tasks().await;
+    for id in ["stale-1", "stale-2"] {
+        let stale = tasks.iter().find(|task| task.id == id).expect(id);
+        assert_eq!(stale.status, TaskStatus::Running);
+    }
+    assert!(matches!(
+        new_task.status,
+        TaskStatus::Running | TaskStatus::Completed
+    ));
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn stale_running(id: &str, downloads: &std::path::Path, created_at_ms: u64) -> Task {
+    Task {
+        id: id.to_string(),
+        url: format!("http://127.0.0.1:9/{id}.bin"),
+        filename: format!("{id}.bin"),
+        part_path: downloads
+            .join(format!("{id}.bin.part"))
+            .to_string_lossy()
+            .into_owned(),
+        final_path: downloads
+            .join(format!("{id}.bin"))
+            .to_string_lossy()
+            .into_owned(),
+        status: TaskStatus::Running,
+        error: None,
+        total_bytes: Some(100),
+        etag: None,
+        created_at_ms,
+        pieces: vec![Piece {
+            start: 0,
+            end: Some(100),
+            received: 40,
+        }],
+    }
 }

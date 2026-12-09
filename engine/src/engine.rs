@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -46,6 +46,7 @@ enum Cmd {
 struct State {
     tasks: Vec<Task>,
     accept_ranges: HashMap<String, bool>,
+    started: HashSet<String>,
     download_dir: PathBuf,
     state_path: PathBuf,
     client: reqwest::Client,
@@ -152,6 +153,7 @@ impl State {
         Ok(Self {
             tasks,
             accept_ranges: HashMap::new(),
+            started: HashSet::new(),
             download_dir: config.download_dir,
             state_path: config.state_path,
             client: http_client(),
@@ -272,7 +274,7 @@ async fn promote(shared: Shared) {
         let running = state
             .tasks
             .iter()
-            .filter(|task| task.status == TaskStatus::Running)
+            .filter(|task| task.status == TaskStatus::Running && state.started.contains(&task.id))
             .count();
         let mut slots = MAX_ACTIVE_TASKS.saturating_sub(running);
         let mut queued: Vec<(String, u64)> = state
@@ -298,6 +300,7 @@ async fn promote(shared: Shared) {
             if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
                 task.status = TaskStatus::Running;
             }
+            state.started.insert(id.clone());
             starts.push((id, accept_ranges, child));
             slots -= 1;
         }
@@ -415,15 +418,20 @@ async fn transfer(
 
     let mut received = info.received;
     let ranged = info.end.is_some() && accept_ranges;
-    if !ranged && received != 0 {
-        received = 0;
-        let guard = file.lock().await;
-        guard
-            .set_len(0)
-            .await
-            .map_err(|err| DlError::Disk(err.to_string()))?;
-        drop(guard);
-        set_received(shared, id, 0).await;
+    if !ranged {
+        let part_len = {
+            let guard = file.lock().await;
+            guard
+                .metadata()
+                .await
+                .map_err(|err| DlError::Disk(err.to_string()))?
+                .len()
+        };
+        if received != 0 || part_len != 0 {
+            return Err(DlError::Net(
+                "已有部分数据且无法续传，已停止重试".to_string(),
+            ));
+        }
     }
 
     let client = shared.lock().await.client.clone();

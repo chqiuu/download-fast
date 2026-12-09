@@ -1,6 +1,8 @@
 use engine::engine::{Engine, EngineConfig};
 use engine::model::{TaskSnapshot, TaskStatus};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -13,12 +15,14 @@ impl TestServer {
     pub async fn spawn(body: Vec<u8>, mode: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let plain_gets = Arc::new(AtomicUsize::new(0));
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
                 let body = body.clone();
+                let plain_gets = plain_gets.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -31,11 +35,24 @@ impl TestServer {
                             .or_else(|| line.strip_prefix("range:"))?;
                         Some(rest.trim().to_string())
                     });
+                    if mode == "drop-partial" && !is_head && range.is_none() {
+                        let attempt = plain_gets.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            let keep = body.len() / 2;
+                            let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Disposition: attachment; filename=\"demo.bin\"\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+                            let mut payload = format!("{keep:x}\r\n").into_bytes();
+                            payload.extend_from_slice(&body[..keep]);
+                            payload.extend_from_slice(b"\r\n0\r\n\r\n");
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.write_all(&payload).await;
+                            return;
+                        }
+                    }
                     let mut response = match mode {
                         "missing" => b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope".to_vec(),
                         "head405" if is_head => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                         "head405" => ranged(&body, range.as_deref()),
-                        "nobody" => full(&body, false),
+                        "nobody" | "drop-partial" => full(&body, false),
                         _ => ranged(&body, range.as_deref()),
                     };
                     if is_head {
