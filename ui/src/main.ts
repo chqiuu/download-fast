@@ -161,6 +161,7 @@ function boot(): void {
 
   const tasks: TaskSnapshot[] = [];
   const removed = new Set<string>();
+  const progressRev = new Map<string, number>();
 
   const showError = (err: unknown) => {
     formError.textContent = commandError(err);
@@ -206,12 +207,15 @@ function boot(): void {
         if (action === "pause") {
           await invoke("pause_task", { id });
         } else if (action === "resume") {
+          const seen = progressRev.get(id) ?? 0;
           await invoke("resume_task", { id });
-          const task = tasks.find((item) => item.id === id);
-          if (task && (task.status === "paused" || task.status === "failed")) {
-            task.status = "queued";
-            task.error = null;
-            render(list, tasks);
+          if ((progressRev.get(id) ?? 0) === seen) {
+            const task = tasks.find((item) => item.id === id);
+            if (task) {
+              task.status = "queued";
+              task.error = null;
+              render(list, tasks);
+            }
           }
         } else if (action === "remove") {
           await invoke("remove_task", { id });
@@ -241,7 +245,11 @@ function boot(): void {
       showError(err);
     }
     await listen<TaskSnapshot>("download://progress", (event) => {
-      upsert(event.payload);
+      const snapshot = event.payload;
+      upsert(snapshot);
+      if (!removed.has(snapshot.id)) {
+        progressRev.set(snapshot.id, (progressRev.get(snapshot.id) ?? 0) + 1);
+      }
     });
   })();
 }
