@@ -176,7 +176,12 @@ async fn persisted_running_tasks_do_not_block_new_download() {
     let tasks = engine.list_tasks().await;
     for id in ["stale-1", "stale-2"] {
         let stale = tasks.iter().find(|task| task.id == id).expect(id);
-        assert_eq!(stale.status, TaskStatus::Running);
+        assert_eq!(stale.status, engine::model::TaskStatus::Failed);
+        let err = stale.error.as_deref().unwrap_or("");
+        assert!(
+            err.starts_with("磁盘写入失败："),
+            "重新打开后应尝试续传，临时文件不存在时失败: {err}"
+        );
     }
     assert!(matches!(
         new_task.status,
@@ -251,6 +256,61 @@ async fn pause_promotes_queued_task() {
         promoted.status
     );
 
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn new_engine_resumes_running_task() {
+    let body = (0..8 * 1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let server = common::TestServer::spawn(body.clone(), "slow").await;
+    let (engine, dir) = common::test_engine().await;
+    let created = engine
+        .add_task(&format!("{}/resume.bin", server.base))
+        .await
+        .unwrap();
+    common::wait_until(&engine, &created.id, |t| t.bytes_received > 0).await;
+    engine.shutdown().await;
+
+    let engine = Engine::open(EngineConfig {
+        download_dir: dir.join("downloads"),
+        state_path: dir.join("state").join("tasks.json"),
+    })
+    .unwrap();
+    let done = common::wait_status(&engine, "completed").await;
+    let saved = fs::read(dir.join("downloads").join(&done.filename)).unwrap();
+    assert_eq!(
+        Sha256::digest(&saved).as_slice(),
+        Sha256::digest(&body).as_slice()
+    );
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn paused_task_stays_paused_across_open() {
+    let body = vec![1u8; 8 * 1024 * 1024];
+    let server = common::TestServer::spawn(body, "slow").await;
+    let (engine, dir) = common::test_engine().await;
+    let created = engine
+        .add_task(&format!("{}/stay.bin", server.base))
+        .await
+        .unwrap();
+    common::wait_until(&engine, &created.id, |t| t.bytes_received > 0).await;
+    engine.pause_task(&created.id).await.unwrap();
+    engine.shutdown().await;
+
+    let engine = Engine::open(EngineConfig {
+        download_dir: dir.join("downloads"),
+        state_path: dir.join("state").join("tasks.json"),
+    })
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let tasks = engine.list_tasks().await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, engine::model::TaskStatus::Paused);
     engine.shutdown().await;
     let _ = fs::remove_dir_all(dir);
 }

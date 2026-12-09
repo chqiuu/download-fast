@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
@@ -59,8 +60,10 @@ struct State {
     state_path: PathBuf,
     client: reqwest::Client,
     cancel: CancellationToken,
+    shutting_down: Arc<AtomicBool>,
     inflight: HashMap<String, Inflight>,
     cmd_tx: mpsc::Sender<Cmd>,
+    last_saved: Instant,
 }
 
 struct Inflight {
@@ -69,6 +72,13 @@ struct Inflight {
 }
 
 type Shared = Arc<Mutex<State>>;
+
+struct Start {
+    id: String,
+    accept_ranges: bool,
+    cancel: CancellationToken,
+    done_tx: oneshot::Sender<()>,
+}
 
 struct PieceView {
     url: String,
@@ -201,13 +211,16 @@ impl State {
             state_path: config.state_path,
             client: http_client(),
             cancel: CancellationToken::new(),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             inflight: HashMap::new(),
             cmd_tx,
+            last_saved: Instant::now(),
         })
     }
 }
 
 async fn run_loop(shared: Shared, mut rx: mpsc::Receiver<Cmd>) {
+    resume_persisted(shared.clone()).await;
     loop {
         let Some(cmd) = rx.recv().await else {
             shutdown_state(&shared).await;
@@ -244,8 +257,20 @@ async fn run_loop(shared: Shared, mut rx: mpsc::Receiver<Cmd>) {
 }
 
 async fn shutdown_state(shared: &Shared) {
+    let waiters = {
+        let mut state = shared.lock().await;
+        state.shutting_down.store(true, Ordering::SeqCst);
+        state.cancel.cancel();
+        state
+            .inflight
+            .iter_mut()
+            .filter_map(|(_, job)| job.done.take())
+            .collect::<Vec<_>>()
+    };
+    for waiter in waiters {
+        let _ = waiter.await;
+    }
     let state = shared.lock().await;
-    state.cancel.cancel();
     let _ = save_tasks(&state.state_path, &state.tasks);
 }
 
@@ -375,10 +400,111 @@ async fn handle_resume(shared: &Shared, id: String) -> Result<(), String> {
     Ok(())
 }
 
+async fn resume_persisted(shared: Shared) {
+    let starts = {
+        let mut state = shared.lock().await;
+        if state.cancel.is_cancelled() || state.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let inferred: Vec<(String, bool)> = state
+            .tasks
+            .iter()
+            .filter(|task| {
+                matches!(task.status, TaskStatus::Running | TaskStatus::Queued)
+                    && !state.accept_ranges.contains_key(&task.id)
+            })
+            .map(|task| (task.id.clone(), persisted_accept_ranges(task)))
+            .collect();
+        for (id, accept_ranges) in inferred {
+            state.accept_ranges.insert(id, accept_ranges);
+        }
+        let running_ids: Vec<String> = state
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Running)
+            .map(|task| task.id.clone())
+            .collect();
+        let mut starts = Vec::new();
+        for id in running_ids {
+            if let Some(start) = arm_task(&mut state, &id, false) {
+                starts.push(start);
+            }
+        }
+        starts
+    };
+    launch_all(shared.clone(), starts);
+    promote(shared).await;
+}
+
+fn persisted_accept_ranges(task: &Task) -> bool {
+    task.pieces.len() > 1
+        || task
+            .pieces
+            .iter()
+            .any(|piece| piece.start > 0 || (piece.received > 0 && piece.end.is_some()))
+}
+
+fn arm_task(state: &mut State, id: &str, set_running: bool) -> Option<Start> {
+    if state
+        .inflight
+        .get(id)
+        .and_then(|job| job.done.as_ref())
+        .is_some()
+    {
+        return None;
+    }
+    let accept_ranges = state.accept_ranges.get(id).copied()?;
+    if set_running {
+        let task = state.tasks.iter_mut().find(|task| task.id == id)?;
+        if task.status != TaskStatus::Queued {
+            return None;
+        }
+        task.status = TaskStatus::Running;
+    } else if !state
+        .tasks
+        .iter()
+        .any(|task| task.id == id && task.status == TaskStatus::Running)
+    {
+        return None;
+    }
+    let cancel = state.cancel.child_token();
+    let (done_tx, done_rx) = oneshot::channel();
+    state.started.insert(id.to_string());
+    state.inflight.insert(
+        id.to_string(),
+        Inflight {
+            token: cancel.clone(),
+            done: Some(done_rx),
+        },
+    );
+    Some(Start {
+        id: id.to_string(),
+        accept_ranges,
+        cancel,
+        done_tx,
+    })
+}
+
+fn launch_all(shared: Shared, starts: Vec<Start>) {
+    for start in starts {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            run_download(
+                shared,
+                start.id,
+                start.accept_ranges,
+                start.cancel,
+                start.done_tx,
+            )
+            .await;
+        });
+    }
+}
+
 async fn promote(shared: Shared) {
     let starts = {
         let mut state = shared.lock().await;
-        if state.cancel.is_cancelled() {
+        if state.cancel.is_cancelled() || state.shutting_down.load(Ordering::SeqCst) {
             return;
         }
         let running = state
@@ -401,34 +527,14 @@ async fn promote(shared: Shared) {
             if slots == 0 {
                 break;
             }
-            let Some(accept_ranges) = state.accept_ranges.get(&id).copied() else {
-                continue;
-            };
-            let child = state.cancel.child_token();
-            let (done_tx, done_rx) = oneshot::channel();
-            if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
-                task.status = TaskStatus::Running;
+            if let Some(start) = arm_task(&mut state, &id, true) {
+                starts.push(start);
+                slots -= 1;
             }
-            state.started.insert(id.clone());
-            state.inflight.insert(
-                id.clone(),
-                Inflight {
-                    token: child.clone(),
-                    done: Some(done_rx),
-                },
-            );
-            starts.push((id, accept_ranges, child, done_tx));
-            slots -= 1;
         }
         starts
     };
-
-    for (id, accept_ranges, cancel, done_tx) in starts {
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            run_download(shared, id, accept_ranges, cancel, done_tx).await;
-        });
-    }
+    launch_all(shared, starts);
 }
 
 async fn run_download(
@@ -441,7 +547,7 @@ async fn run_download(
     let file = match open_part(&shared, &id).await {
         Ok(file) => file,
         Err(err) => {
-            if is_running(&shared, &id).await {
+            if !is_shutting_down(&shared).await && is_running(&shared, &id).await {
                 mark_failed(&shared, &id, err).await;
                 notify_promote(&shared).await;
             }
@@ -491,6 +597,9 @@ async fn run_download(
         }
     }
 
+    if is_shutting_down(&shared).await {
+        return;
+    }
     if let Some(err) = failure {
         if is_running(&shared, &id).await {
             mark_failed(&shared, &id, err).await;
@@ -512,12 +621,16 @@ async fn run_download(
         Ok(true) => notify_promote(&shared).await,
         Ok(false) => {}
         Err(err) => {
-            if is_running(&shared, &id).await {
+            if !is_shutting_down(&shared).await && is_running(&shared, &id).await {
                 mark_failed(&shared, &id, err).await;
                 notify_promote(&shared).await;
             }
         }
     }
+}
+
+async fn is_shutting_down(shared: &Shared) -> bool {
+    shared.lock().await.shutting_down.load(Ordering::SeqCst)
 }
 
 async fn is_running(shared: &Shared, id: &str) -> bool {
@@ -801,6 +914,11 @@ async fn set_received(shared: &Shared, id: &str, index: usize, received: u64) {
             piece.received = received;
         }
     }
+    if state.last_saved.elapsed() >= Duration::from_secs(1)
+        && save_tasks(&state.state_path, &state.tasks).is_ok()
+    {
+        state.last_saved = Instant::now();
+    }
 }
 
 fn content_range_start(value: &str) -> Option<u64> {
@@ -829,7 +947,7 @@ async fn finish_file(
     drop(file);
     let paths = {
         let state = shared.lock().await;
-        if cancel.is_cancelled() {
+        if state.shutting_down.load(Ordering::SeqCst) || cancel.is_cancelled() {
             return Ok(false);
         }
         let Some(task) = state.tasks.iter().find(|task| task.id == id) else {
@@ -851,7 +969,8 @@ async fn finish_file(
         .map_err(|err| DlError::Disk(err.to_string()))?;
 
     let mut state = shared.lock().await;
-    let still_running = !cancel.is_cancelled()
+    let still_running = !state.shutting_down.load(Ordering::SeqCst)
+        && !cancel.is_cancelled()
         && state
             .tasks
             .iter()
@@ -880,6 +999,9 @@ async fn mark_failed(shared: &Shared, id: &str, err: DlError) {
         DlError::Disk(msg) => format!("磁盘写入失败：{msg}"),
     };
     let mut state = shared.lock().await;
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
     if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
         if task.status != TaskStatus::Running && task.status != TaskStatus::Queued {
             return;
