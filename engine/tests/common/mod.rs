@@ -1,3 +1,7 @@
+use engine::engine::{Engine, EngineConfig};
+use engine::model::{TaskSnapshot, TaskStatus};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -89,4 +93,73 @@ fn ranged(body: &[u8], range: Option<&str>) -> Vec<u8> {
     let mut out = headers("HTTP/1.1 206 Partial Content", &extra, slice.len());
     out.extend_from_slice(slice);
     out
+}
+
+#[allow(dead_code)]
+pub async fn test_engine() -> (Engine, PathBuf) {
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("download-fast-run-{n}"));
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let engine = Engine::open(EngineConfig {
+        download_dir: dir.join("downloads"),
+        state_path: dir.join("state").join("tasks.json"),
+    })
+    .unwrap();
+    (engine, dir)
+}
+
+#[allow(dead_code)]
+pub async fn wait_until(
+    engine: &Engine,
+    id: &str,
+    mut pred: impl FnMut(&TaskSnapshot) -> bool,
+) -> TaskSnapshot {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(task) = engine.list_tasks().await.into_iter().find(|t| t.id == id) {
+            if task.status == TaskStatus::Failed {
+                panic!("任务失败: {:?}", task.error);
+            }
+            if pred(&task) {
+                return task;
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("等待任务 {id} 超时");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[allow(dead_code)]
+pub async fn wait_status(engine: &Engine, want: &str) -> TaskSnapshot {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let tasks = engine.list_tasks().await;
+        if let Some(task) = tasks.into_iter().find(|t| status_name(&t.status) == want) {
+            if want != "failed" && task.status == TaskStatus::Failed {
+                panic!("任务失败: {:?}", task.error);
+            }
+            return task;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("等待状态 {want} 超时");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[allow(dead_code)]
+fn status_name(status: &TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Queued => "queued",
+        TaskStatus::Running => "running",
+        TaskStatus::Paused => "paused",
+        TaskStatus::Completed => "completed",
+        TaskStatus::Failed => "failed",
+    }
 }

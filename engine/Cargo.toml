@@ -4,10 +4,14 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util", "sync"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util", "sync", "fs"] }
+tokio-util = "0.7.20"
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
+sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util", "net", "sync"] }

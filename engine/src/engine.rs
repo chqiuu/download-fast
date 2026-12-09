@@ -1,0 +1,596 @@
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use reqwest::header::{IF_RANGE, RANGE};
+use reqwest::StatusCode;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::filename::allocate_paths;
+pub use crate::model::TaskSnapshot;
+use crate::model::{plan_pieces, Task, TaskStatus, MAX_ACTIVE_TASKS};
+use crate::probe::{http_client, probe};
+use crate::store::{load_tasks, save_tasks};
+use crate::urlcheck::validate_url;
+
+pub struct EngineConfig {
+    pub download_dir: PathBuf,
+    pub state_path: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    tx: mpsc::Sender<Cmd>,
+}
+
+enum Cmd {
+    Add {
+        url: String,
+        reply: oneshot::Sender<Result<TaskSnapshot, String>>,
+    },
+    List {
+        reply: oneshot::Sender<Vec<TaskSnapshot>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+    Promote,
+}
+
+struct State {
+    tasks: Vec<Task>,
+    accept_ranges: HashMap<String, bool>,
+    download_dir: PathBuf,
+    state_path: PathBuf,
+    client: reqwest::Client,
+    cancel: CancellationToken,
+    cmd_tx: mpsc::Sender<Cmd>,
+}
+
+type Shared = Arc<Mutex<State>>;
+
+struct PieceView {
+    url: String,
+    start: u64,
+    end: Option<u64>,
+    received: u64,
+    etag: Option<String>,
+    status: TaskStatus,
+}
+
+enum Transfer {
+    Done,
+    Cancelled,
+}
+
+enum DlError {
+    Net(String),
+    Disk(String),
+}
+
+impl Engine {
+    pub fn open(config: EngineConfig) -> Result<Engine, String> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("download-engine".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("构建下载运行时失败：{err}")));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+                    let state = match State::load(config, cmd_tx.clone()) {
+                        Ok(state) => state,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    if ready_tx.send(Ok(Engine { tx: cmd_tx })).is_err() {
+                        return;
+                    }
+                    run_loop(Arc::new(Mutex::new(state)), cmd_rx).await;
+                });
+            })
+            .map_err(|err| format!("启动下载线程失败：{err}"))?;
+        match ready_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err("下载线程已退出".to_string()),
+        }
+    }
+
+    pub async fn add_task(&self, url: &str) -> Result<TaskSnapshot, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Add {
+                url: url.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "引擎已关闭".to_string())?;
+        reply_rx.await.map_err(|_| "引擎已关闭".to_string())?
+    }
+
+    pub async fn list_tasks(&self) -> Vec<TaskSnapshot> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.tx.send(Cmd::List { reply: reply_tx }).await.is_err() {
+            return Vec::new();
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
+    pub async fn shutdown(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Cmd::Shutdown { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = reply_rx.await;
+    }
+}
+
+impl State {
+    fn load(config: EngineConfig, cmd_tx: mpsc::Sender<Cmd>) -> Result<Self, String> {
+        let tasks = load_tasks(&config.state_path)?;
+        Ok(Self {
+            tasks,
+            accept_ranges: HashMap::new(),
+            download_dir: config.download_dir,
+            state_path: config.state_path,
+            client: http_client(),
+            cancel: CancellationToken::new(),
+            cmd_tx,
+        })
+    }
+}
+
+async fn run_loop(shared: Shared, mut rx: mpsc::Receiver<Cmd>) {
+    loop {
+        let Some(cmd) = rx.recv().await else {
+            shutdown_state(&shared).await;
+            break;
+        };
+        match cmd {
+            Cmd::Add { url, reply } => {
+                let result = handle_add(&shared, url).await;
+                let _ = reply.send(result);
+            }
+            Cmd::List { reply } => {
+                let snapshots = {
+                    let state = shared.lock().await;
+                    state.tasks.iter().map(snapshot_of).collect()
+                };
+                let _ = reply.send(snapshots);
+            }
+            Cmd::Shutdown { reply } => {
+                shutdown_state(&shared).await;
+                let _ = reply.send(());
+                break;
+            }
+            Cmd::Promote => promote(shared.clone()).await,
+        }
+    }
+}
+
+async fn shutdown_state(shared: &Shared) {
+    let state = shared.lock().await;
+    state.cancel.cancel();
+    let _ = save_tasks(&state.state_path, &state.tasks);
+}
+
+async fn handle_add(shared: &Shared, url: String) -> Result<TaskSnapshot, String> {
+    validate_url(&url)?;
+    let client = shared.lock().await.client.clone();
+    let found = probe(&client, &url).await?;
+
+    let id = {
+        let mut state = shared.lock().await;
+        let (final_path, part_path) = allocate_paths(&state.download_dir, &found.filename);
+        std::fs::File::create(&part_path).map_err(|err| format!("磁盘写入失败：{err}"))?;
+        let filename = final_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string());
+        let id = Uuid::new_v4().to_string();
+        let task = Task {
+            id: id.clone(),
+            url,
+            filename,
+            part_path: part_path.to_string_lossy().into_owned(),
+            final_path: final_path.to_string_lossy().into_owned(),
+            status: TaskStatus::Queued,
+            error: None,
+            total_bytes: found.total_bytes,
+            etag: found.etag,
+            created_at_ms: now_ms(),
+            pieces: plan_pieces(found.total_bytes, found.accept_ranges),
+        };
+        state.accept_ranges.insert(id.clone(), found.accept_ranges);
+        state.tasks.push(task);
+        if let Err(err) = save_tasks(&state.state_path, &state.tasks) {
+            state.tasks.pop();
+            state.accept_ranges.remove(&id);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(err);
+        }
+        id
+    };
+
+    promote(shared.clone()).await;
+    let state = shared.lock().await;
+    state
+        .tasks
+        .iter()
+        .find(|task| task.id == id)
+        .map(snapshot_of)
+        .ok_or_else(|| "任务创建失败".to_string())
+}
+
+fn snapshot_of(task: &Task) -> TaskSnapshot {
+    TaskSnapshot {
+        id: task.id.clone(),
+        url: task.url.clone(),
+        filename: task.filename.clone(),
+        status: task.status.clone(),
+        error: task.error.clone(),
+        total_bytes: task.total_bytes,
+        bytes_received: task.bytes_received(),
+        speed_bps: 0,
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+async fn promote(shared: Shared) {
+    let starts = {
+        let mut state = shared.lock().await;
+        if state.cancel.is_cancelled() {
+            return;
+        }
+        let running = state
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Running)
+            .count();
+        let mut slots = MAX_ACTIVE_TASKS.saturating_sub(running);
+        let mut queued: Vec<(String, u64)> = state
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.status == TaskStatus::Queued
+                    && task.pieces.len() == 1
+                    && state.accept_ranges.contains_key(&task.id)
+            })
+            .map(|task| (task.id.clone(), task.created_at_ms))
+            .collect();
+        queued.sort_by_key(|(_, created)| *created);
+        let mut starts = Vec::new();
+        for (id, _) in queued {
+            if slots == 0 {
+                break;
+            }
+            let Some(accept_ranges) = state.accept_ranges.get(&id).copied() else {
+                continue;
+            };
+            let child = state.cancel.child_token();
+            if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+                task.status = TaskStatus::Running;
+            }
+            starts.push((id, accept_ranges, child));
+            slots -= 1;
+        }
+        starts
+    };
+
+    for (id, accept_ranges, cancel) in starts {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            run_download(shared, id, accept_ranges, cancel).await;
+        });
+    }
+}
+
+async fn run_download(shared: Shared, id: String, accept_ranges: bool, cancel: CancellationToken) {
+    let file = match open_part(&shared, &id).await {
+        Ok(file) => file,
+        Err(err) => {
+            mark_failed(&shared, &id, err).await;
+            notify_promote(&shared).await;
+            return;
+        }
+    };
+
+    let mut last_error = String::from("未知错误");
+    for _ in 0..3 {
+        if cancel.is_cancelled() {
+            return;
+        }
+        match transfer(&shared, &id, accept_ranges, &cancel, &file).await {
+            Ok(Transfer::Done) => {
+                if let Err(err) = finish_file(&shared, &id, file).await {
+                    mark_failed(&shared, &id, err).await;
+                    notify_promote(&shared).await;
+                    return;
+                }
+                mark_completed(&shared, &id).await;
+                notify_promote(&shared).await;
+                return;
+            }
+            Ok(Transfer::Cancelled) => return,
+            Err(DlError::Disk(msg)) => {
+                mark_failed(&shared, &id, DlError::Disk(msg)).await;
+                notify_promote(&shared).await;
+                return;
+            }
+            Err(DlError::Net(msg)) => {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                last_error = msg;
+            }
+        }
+    }
+    if cancel.is_cancelled() {
+        return;
+    }
+    mark_failed(&shared, &id, DlError::Net(last_error)).await;
+    notify_promote(&shared).await;
+}
+
+async fn notify_promote(shared: &Shared) {
+    let tx = shared.lock().await.cmd_tx.clone();
+    let _ = tx.send(Cmd::Promote).await;
+}
+
+async fn open_part(shared: &Shared, id: &str) -> Result<Arc<Mutex<tokio::fs::File>>, DlError> {
+    let part_path = {
+        let state = shared.lock().await;
+        state
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .map(|task| PathBuf::from(&task.part_path))
+    };
+    let Some(part_path) = part_path else {
+        return Err(DlError::Disk("临时文件不存在".to_string()));
+    };
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(part_path)
+        .await
+        .map_err(|err| DlError::Disk(err.to_string()))?;
+    Ok(Arc::new(Mutex::new(file)))
+}
+
+async fn transfer(
+    shared: &Shared,
+    id: &str,
+    accept_ranges: bool,
+    cancel: &CancellationToken,
+    file: &Arc<Mutex<tokio::fs::File>>,
+) -> Result<Transfer, DlError> {
+    let Some(info) = load_piece(shared, id).await else {
+        return Ok(Transfer::Cancelled);
+    };
+    if info.status != TaskStatus::Running {
+        return Ok(Transfer::Cancelled);
+    }
+
+    let expected = match info.end {
+        Some(end) if end < info.start => return Err(DlError::Net("分块范围无效".to_string())),
+        Some(end) => Some(end - info.start),
+        None => None,
+    };
+    if let Some(expected) = expected {
+        if info.received > expected {
+            return Err(DlError::Net("已接收字节超出文件长度".to_string()));
+        }
+        if info.received == expected {
+            return Ok(Transfer::Done);
+        }
+    }
+
+    let mut received = info.received;
+    let ranged = info.end.is_some() && accept_ranges;
+    if !ranged && received != 0 {
+        received = 0;
+        let guard = file.lock().await;
+        guard
+            .set_len(0)
+            .await
+            .map_err(|err| DlError::Disk(err.to_string()))?;
+        drop(guard);
+        set_received(shared, id, 0).await;
+    }
+
+    let client = shared.lock().await.client.clone();
+    let mut request = client.get(&info.url);
+    if let Some(end) = info.end.filter(|_| ranged) {
+        let first = info.start + received;
+        let last = end - 1;
+        if first > last {
+            return Ok(Transfer::Done);
+        }
+        request = request.header(RANGE, format!("bytes={first}-{last}"));
+        if let Some(etag) = &info.etag {
+            request = request.header(IF_RANGE, etag);
+        }
+    }
+
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(Transfer::Cancelled),
+        result = tokio::time::timeout(Duration::from_secs(30), request.send()) => {
+            match result {
+                Ok(Ok(response)) => response,
+                Ok(Err(err)) => return Err(DlError::Net(err.to_string())),
+                Err(_) => return Err(DlError::Net("等待数据超时".to_string())),
+            }
+        }
+    };
+
+    let status = response.status();
+    if ranged {
+        if status != StatusCode::PARTIAL_CONTENT {
+            return Err(DlError::Net(format!("服务器返回 {}", status.as_u16())));
+        }
+    } else if status != StatusCode::OK {
+        return Err(DlError::Net(format!("服务器返回 {}", status.as_u16())));
+    }
+
+    let mut stream = Box::pin(response.bytes_stream());
+    loop {
+        if expected.is_some_and(|expected| received >= expected) {
+            break;
+        }
+        let item = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(Transfer::Cancelled),
+            result = tokio::time::timeout(Duration::from_secs(30), stream.next()) => result,
+        };
+        let chunk = match item {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(err))) => return Err(DlError::Net(err.to_string())),
+            Ok(None) => break,
+            Err(_) => return Err(DlError::Net("等待数据超时".to_string())),
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut bytes = chunk.as_ref();
+        if let Some(expected) = expected {
+            let room = expected.saturating_sub(received);
+            if room == 0 {
+                break;
+            }
+            if bytes.len() as u64 > room {
+                bytes = &bytes[..room as usize];
+            }
+        }
+        let pos = info.start + received;
+        {
+            let mut guard = file.lock().await;
+            guard
+                .seek(SeekFrom::Start(pos))
+                .await
+                .map_err(|err| DlError::Disk(err.to_string()))?;
+            guard
+                .write_all(bytes)
+                .await
+                .map_err(|err| DlError::Disk(err.to_string()))?;
+        }
+        received += bytes.len() as u64;
+        set_received(shared, id, received).await;
+    }
+
+    if let Some(expected) = expected {
+        if received != expected {
+            return Err(DlError::Net(format!("数据不完整：{received}/{expected}")));
+        }
+    }
+    Ok(Transfer::Done)
+}
+
+async fn load_piece(shared: &Shared, id: &str) -> Option<PieceView> {
+    let state = shared.lock().await;
+    let task = state.tasks.iter().find(|task| task.id == id)?;
+    let piece = task.pieces.first()?;
+    Some(PieceView {
+        url: task.url.clone(),
+        start: piece.start,
+        end: piece.end,
+        received: piece.received,
+        etag: task.etag.clone(),
+        status: task.status.clone(),
+    })
+}
+
+async fn set_received(shared: &Shared, id: &str, received: u64) {
+    let mut state = shared.lock().await;
+    if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+        if let Some(piece) = task.pieces.first_mut() {
+            piece.received = received;
+        }
+    }
+}
+
+async fn finish_file(
+    shared: &Shared,
+    id: &str,
+    file: Arc<Mutex<tokio::fs::File>>,
+) -> Result<(), DlError> {
+    {
+        let guard = file.lock().await;
+        guard
+            .sync_all()
+            .await
+            .map_err(|err| DlError::Disk(err.to_string()))?;
+    }
+    drop(file);
+    let paths = {
+        let state = shared.lock().await;
+        state.tasks.iter().find(|task| task.id == id).map(|task| {
+            (
+                PathBuf::from(&task.part_path),
+                PathBuf::from(&task.final_path),
+            )
+        })
+    };
+    let Some((part_path, final_path)) = paths else {
+        return Err(DlError::Disk("任务不存在".to_string()));
+    };
+    tokio::fs::rename(part_path, final_path)
+        .await
+        .map_err(|err| DlError::Disk(err.to_string()))
+}
+
+async fn mark_completed(shared: &Shared, id: &str) {
+    let mut state = shared.lock().await;
+    if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+        if task.total_bytes.is_none() {
+            task.total_bytes = Some(task.bytes_received());
+        }
+        task.status = TaskStatus::Completed;
+        task.error = None;
+    }
+    let _ = save_tasks(&state.state_path, &state.tasks);
+}
+
+async fn mark_failed(shared: &Shared, id: &str, err: DlError) {
+    let message = match err {
+        DlError::Net(msg) => format!("下载失败：{msg}"),
+        DlError::Disk(msg) => format!("磁盘写入失败：{msg}"),
+    };
+    let mut state = shared.lock().await;
+    if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+        if task.status != TaskStatus::Running && task.status != TaskStatus::Queued {
+            return;
+        }
+        task.status = TaskStatus::Failed;
+        task.error = Some(message);
+    }
+    let _ = save_tasks(&state.state_path, &state.tasks);
+}

@@ -38,6 +38,18 @@ impl Task {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSnapshot {
+    pub id: String,
+    pub url: String,
+    pub filename: String,
+    pub status: TaskStatus,
+    pub error: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub bytes_received: u64,
+    pub speed_bps: u64,
+}
+
 pub const MIN_PIECE: u64 = 4 * 1024 * 1024;
 pub const MAX_CONNECTIONS: usize = 16;
 pub const MAX_PIECES: usize = 256;
@@ -45,17 +57,29 @@ pub const MAX_ACTIVE_TASKS: usize = 2;
 
 pub fn plan_pieces(total_bytes: Option<u64>, accept_ranges: bool) -> Vec<Piece> {
     let Some(total) = total_bytes else {
-        return vec![Piece { start: 0, end: None, received: 0 }];
+        return vec![Piece {
+            start: 0,
+            end: None,
+            received: 0,
+        }];
     };
     if !accept_ranges || total <= MIN_PIECE {
-        return vec![Piece { start: 0, end: Some(total), received: 0 }];
+        return vec![Piece {
+            start: 0,
+            end: Some(total),
+            received: 0,
+        }];
     }
     let piece_size = MIN_PIECE.max(total.div_ceil(MAX_PIECES as u64));
     let mut pieces = Vec::new();
     let mut start = 0u64;
     while start < total {
         let end = (start + piece_size).min(total);
-        pieces.push(Piece { start, end: Some(end), received: 0 });
+        pieces.push(Piece {
+            start,
+            end: Some(end),
+            received: 0,
+        });
         start = end;
     }
     pieces
@@ -73,15 +97,27 @@ mod tests {
     fn small_or_unknown_or_no_range_is_one_piece() {
         assert_eq!(
             plan_pieces(None, true),
-            vec![Piece { start: 0, end: None, received: 0 }]
+            vec![Piece {
+                start: 0,
+                end: None,
+                received: 0
+            }]
         );
         assert_eq!(
             plan_pieces(Some(MIN_PIECE), true),
-            vec![Piece { start: 0, end: Some(MIN_PIECE), received: 0 }]
+            vec![Piece {
+                start: 0,
+                end: Some(MIN_PIECE),
+                received: 0
+            }]
         );
         assert_eq!(
             plan_pieces(Some(MIN_PIECE * 8), false),
-            vec![Piece { start: 0, end: Some(MIN_PIECE * 8), received: 0 }]
+            vec![Piece {
+                start: 0,
+                end: Some(MIN_PIECE * 8),
+                received: 0
+            }]
         );
         assert_eq!(connection_count(&plan_pieces(Some(MIN_PIECE), true)), 1);
     }
@@ -92,8 +128,16 @@ mod tests {
         assert_eq!(
             pieces,
             vec![
-                Piece { start: 0, end: Some(MIN_PIECE), received: 0 },
-                Piece { start: MIN_PIECE, end: Some(MIN_PIECE * 2), received: 0 },
+                Piece {
+                    start: 0,
+                    end: Some(MIN_PIECE),
+                    received: 0
+                },
+                Piece {
+                    start: MIN_PIECE,
+                    end: Some(MIN_PIECE * 2),
+                    received: 0
+                },
             ]
         );
         assert_eq!(connection_count(&pieces), 2);
