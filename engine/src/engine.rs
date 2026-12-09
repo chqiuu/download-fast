@@ -321,36 +321,39 @@ fn snapshots_now(state: &mut State) -> Vec<TaskSnapshot> {
 }
 
 async fn publish_running(shared: &Shared) {
-    let (progress, snapshots) = {
-        let mut state = shared.lock().await;
-        let now = Instant::now();
-        let running: Vec<(String, u64)> = state
-            .tasks
-            .iter()
-            .filter(|task| task.status == TaskStatus::Running)
-            .map(|task| (task.id.clone(), task.bytes_received()))
-            .collect();
-        for (id, bytes) in &running {
-            let window = state.samples.entry(id.clone()).or_default();
-            window.push_back((now, *bytes));
-            prune_samples(window, now);
-        }
-        let speeds: HashMap<String, u64> = state
-            .samples
-            .iter()
-            .map(|(id, window)| (id.clone(), speed_from_samples(window)))
-            .collect();
-        let snapshots = state
-            .tasks
-            .iter()
-            .filter(|task| task.status == TaskStatus::Running)
-            .map(|task| snapshot_of(task, speeds.get(&task.id).copied().unwrap_or(0)))
-            .collect::<Vec<_>>();
-        prune_sample_map(&mut state, now);
-        (state.progress.clone(), snapshots)
-    };
+    let mut state = shared.lock().await;
+    let now = Instant::now();
+    let running: Vec<(String, u64)> = state
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Running)
+        .map(|task| (task.id.clone(), task.bytes_received()))
+        .collect();
+    for (id, bytes) in &running {
+        let window = state.samples.entry(id.clone()).or_default();
+        window.push_back((now, *bytes));
+        prune_samples(window, now);
+    }
+    let speeds: HashMap<String, u64> = state
+        .samples
+        .iter()
+        .map(|(id, window)| (id.clone(), speed_from_samples(window)))
+        .collect();
+    let snapshots = state
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Running)
+        .map(|task| snapshot_of(task, speeds.get(&task.id).copied().unwrap_or(0)))
+        .collect::<Vec<_>>();
+    prune_sample_map(&mut state, now);
     for snapshot in snapshots {
-        let _ = progress.send(snapshot);
+        let still_running = state
+            .tasks
+            .iter()
+            .any(|task| task.id == snapshot.id && task.status == TaskStatus::Running);
+        if still_running {
+            let _ = state.progress.send(snapshot);
+        }
     }
 }
 
