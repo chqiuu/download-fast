@@ -1,8 +1,41 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Piece {
     pub start: u64,
     pub end: Option<u64>,
     pub received: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub url: String,
+    pub filename: String,
+    pub part_path: String,
+    pub final_path: String,
+    pub status: TaskStatus,
+    pub error: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub etag: Option<String>,
+    pub created_at_ms: u64,
+    pub pieces: Vec<Piece>,
+}
+
+impl Task {
+    pub fn bytes_received(&self) -> u64 {
+        self.pieces.iter().map(|piece| piece.received).sum()
+    }
 }
 
 pub const MIN_PIECE: u64 = 4 * 1024 * 1024;
