@@ -323,16 +323,18 @@ async fn handle_pause(shared: &Shared, id: String) -> Result<(), String> {
         let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) else {
             return Err("任务不存在".to_string());
         };
-        let previous = task.status.clone();
-        let previous_error = task.error.clone();
-        task.status = TaskStatus::Paused;
-        task.error = None;
-        if let Err(err) = save_tasks(&state.state_path, &state.tasks) {
-            if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
-                task.status = previous;
-                task.error = previous_error;
+        if matches!(task.status, TaskStatus::Running | TaskStatus::Queued) {
+            let previous = task.status.clone();
+            let previous_error = task.error.clone();
+            task.status = TaskStatus::Paused;
+            task.error = None;
+            if let Err(err) = save_tasks(&state.state_path, &state.tasks) {
+                if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+                    task.status = previous;
+                    task.error = previous_error;
+                }
+                return Err(err);
             }
-            return Err(err);
         }
         state.inflight.get_mut(&id).and_then(|job| {
             job.token.cancel();
@@ -864,6 +866,7 @@ async fn finish_file(
         task.status = TaskStatus::Completed;
         task.error = None;
     }
+    state.inflight.remove(id);
     let _ = save_tasks(&state.state_path, &state.tasks);
     Ok(true)
 }
@@ -881,5 +884,6 @@ async fn mark_failed(shared: &Shared, id: &str, err: DlError) {
         task.status = TaskStatus::Failed;
         task.error = Some(message);
     }
+    state.inflight.remove(id);
     let _ = save_tasks(&state.state_path, &state.tasks);
 }

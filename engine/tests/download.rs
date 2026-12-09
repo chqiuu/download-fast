@@ -29,6 +29,14 @@ async fn no_range_download_matches_hash() {
         .await
         .unwrap();
     let task = common::wait_status(&engine, "completed").await;
+    engine.pause_task(&task.id).await.unwrap();
+    let after_pause = engine
+        .list_tasks()
+        .await
+        .into_iter()
+        .find(|item| item.id == task.id)
+        .expect("任务仍在");
+    assert_eq!(after_pause.status, TaskStatus::Completed);
     let saved = fs::read(dir.join("downloads").join(&task.filename)).unwrap();
     assert_eq!(
         Sha256::digest(&saved).as_slice(),
