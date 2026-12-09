@@ -456,6 +456,59 @@ async fn third_task_stays_queued_until_a_slot_frees() {
     let _ = fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn remove_running_task_promotes_queued() {
+    let body = vec![3u8; 1024];
+    let (server, release) = common::TestServer::spawn_hang(body).await;
+    let (engine, dir) = common::test_engine().await;
+    let a = engine
+        .add_task(&format!("{}/a.bin", server.base))
+        .await
+        .unwrap();
+    let b = engine
+        .add_task(&format!("{}/b.bin", server.base))
+        .await
+        .unwrap();
+    let c = engine
+        .add_task(&format!("{}/c.bin", server.base))
+        .await
+        .unwrap();
+    let running = common::wait_until(&engine, &a.id, |t| {
+        t.status == engine::model::TaskStatus::Running
+    })
+    .await;
+    common::wait_until(&engine, &b.id, |t| {
+        t.status == engine::model::TaskStatus::Running
+    })
+    .await;
+    common::wait_until(&engine, &c.id, |t| {
+        t.status == engine::model::TaskStatus::Queued
+    })
+    .await;
+    let part = dir
+        .join("downloads")
+        .join(format!("{}.part", running.filename));
+    engine.remove_task(&a.id).await.unwrap();
+    let tasks = engine.list_tasks().await;
+    assert!(tasks.iter().all(|task| task.id != a.id));
+    let third = tasks
+        .iter()
+        .find(|task| task.id == c.id)
+        .expect("排队任务仍在");
+    assert!(
+        matches!(
+            third.status,
+            engine::model::TaskStatus::Running | engine::model::TaskStatus::Completed
+        ),
+        "第三个任务状态是 {:?}",
+        third.status
+    );
+    assert!(!part.exists());
+    release.notify_waiters();
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn stale_running(id: &str, downloads: &std::path::Path, created_at_ms: u64) -> Task {
     Task {
         id: id.to_string(),

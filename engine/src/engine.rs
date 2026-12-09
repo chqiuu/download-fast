@@ -493,6 +493,8 @@ async fn handle_remove(shared: &Shared, id: String) -> Result<(), String> {
     state.started.remove(&id);
     state.inflight.remove(&id);
     save_tasks(&state.state_path, &state.tasks)?;
+    drop(state);
+    promote(shared.clone()).await;
     Ok(())
 }
 
