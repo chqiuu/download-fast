@@ -60,12 +60,32 @@ impl TestServer {
                             response.truncate(pos + 4);
                         }
                     }
-                    let _ = socket.write_all(&response).await;
+                    if mode == "slow" {
+                        write_slow(&mut socket, &response).await;
+                    } else {
+                        let _ = socket.write_all(&response).await;
+                    }
                 });
             }
         });
         Self {
             base: format!("http://127.0.0.1:{port}"),
+        }
+    }
+}
+
+async fn write_slow(socket: &mut tokio::net::TcpStream, response: &[u8]) {
+    const CHUNK: usize = 64 * 1024;
+    let mut offset = 0;
+    while offset < response.len() {
+        let end = (offset + CHUNK).min(response.len());
+        let wrote = end - offset;
+        if socket.write_all(&response[offset..end]).await.is_err() {
+            return;
+        }
+        offset = end;
+        if wrote == CHUNK {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         }
     }
 }
@@ -113,12 +133,19 @@ fn ranged(body: &[u8], range: Option<&str>) -> Vec<u8> {
 }
 
 #[allow(dead_code)]
-pub async fn test_engine() -> (Engine, PathBuf) {
-    let n = SystemTime::now()
+pub fn scratch_dir() -> PathBuf {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let t = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("download-fast-run-{n}"));
+    std::env::temp_dir().join(format!("download-fast-run-{t}-{n}"))
+}
+
+#[allow(dead_code)]
+pub async fn test_engine() -> (Engine, PathBuf) {
+    let dir = scratch_dir();
     std::fs::create_dir_all(dir.join("downloads")).unwrap();
     std::fs::create_dir_all(dir.join("state")).unwrap();
     let engine = Engine::open(EngineConfig {

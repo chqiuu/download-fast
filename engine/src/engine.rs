@@ -40,6 +40,14 @@ enum Cmd {
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+    Pause {
+        id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Resume {
+        id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Promote,
 }
 
@@ -51,7 +59,13 @@ struct State {
     state_path: PathBuf,
     client: reqwest::Client,
     cancel: CancellationToken,
+    inflight: HashMap<String, Inflight>,
     cmd_tx: mpsc::Sender<Cmd>,
+}
+
+struct Inflight {
+    token: CancellationToken,
+    done: Option<oneshot::Receiver<()>>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -138,6 +152,30 @@ impl Engine {
         reply_rx.await.unwrap_or_default()
     }
 
+    pub async fn pause_task(&self, id: &str) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Pause {
+                id: id.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "引擎已关闭".to_string())?;
+        reply_rx.await.map_err(|_| "引擎已关闭".to_string())?
+    }
+
+    pub async fn resume_task(&self, id: &str) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Resume {
+                id: id.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "引擎已关闭".to_string())?;
+        reply_rx.await.map_err(|_| "引擎已关闭".to_string())?
+    }
+
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -163,6 +201,7 @@ impl State {
             state_path: config.state_path,
             client: http_client(),
             cancel: CancellationToken::new(),
+            inflight: HashMap::new(),
             cmd_tx,
         })
     }
@@ -190,6 +229,14 @@ async fn run_loop(shared: Shared, mut rx: mpsc::Receiver<Cmd>) {
                 shutdown_state(&shared).await;
                 let _ = reply.send(());
                 break;
+            }
+            Cmd::Pause { id, reply } => {
+                let result = handle_pause(&shared, id).await;
+                let _ = reply.send(result);
+            }
+            Cmd::Resume { id, reply } => {
+                let result = handle_resume(&shared, id).await;
+                let _ = reply.send(result);
             }
             Cmd::Promote => promote(shared.clone()).await,
         }
@@ -270,6 +317,59 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+async fn handle_pause(shared: &Shared, id: String) -> Result<(), String> {
+    let done = {
+        let mut state = shared.lock().await;
+        let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) else {
+            return Err("任务不存在".to_string());
+        };
+        let previous = task.status.clone();
+        let previous_error = task.error.clone();
+        task.status = TaskStatus::Paused;
+        task.error = None;
+        if let Err(err) = save_tasks(&state.state_path, &state.tasks) {
+            if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+                task.status = previous;
+                task.error = previous_error;
+            }
+            return Err(err);
+        }
+        state.inflight.get_mut(&id).and_then(|job| {
+            job.token.cancel();
+            job.done.take()
+        })
+    };
+    if let Some(done) = done {
+        let _ = done.await;
+        let state = shared.lock().await;
+        if state
+            .tasks
+            .iter()
+            .any(|task| task.id == id && task.status == TaskStatus::Paused)
+        {
+            save_tasks(&state.state_path, &state.tasks)?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_resume(shared: &Shared, id: String) -> Result<(), String> {
+    {
+        let mut state = shared.lock().await;
+        let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) else {
+            return Err("任务不存在".to_string());
+        };
+        if task.status != TaskStatus::Paused && task.status != TaskStatus::Failed {
+            return Err("当前状态不能继续".to_string());
+        }
+        task.status = TaskStatus::Queued;
+        task.error = None;
+        save_tasks(&state.state_path, &state.tasks)?;
+    }
+    promote(shared.clone()).await;
+    Ok(())
+}
+
 async fn promote(shared: Shared) {
     let starts = {
         let mut state = shared.lock().await;
@@ -300,30 +400,46 @@ async fn promote(shared: Shared) {
                 continue;
             };
             let child = state.cancel.child_token();
+            let (done_tx, done_rx) = oneshot::channel();
             if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
                 task.status = TaskStatus::Running;
             }
             state.started.insert(id.clone());
-            starts.push((id, accept_ranges, child));
+            state.inflight.insert(
+                id.clone(),
+                Inflight {
+                    token: child.clone(),
+                    done: Some(done_rx),
+                },
+            );
+            starts.push((id, accept_ranges, child, done_tx));
             slots -= 1;
         }
         starts
     };
 
-    for (id, accept_ranges, cancel) in starts {
+    for (id, accept_ranges, cancel, done_tx) in starts {
         let shared = shared.clone();
         tokio::spawn(async move {
-            run_download(shared, id, accept_ranges, cancel).await;
+            run_download(shared, id, accept_ranges, cancel, done_tx).await;
         });
     }
 }
 
-async fn run_download(shared: Shared, id: String, accept_ranges: bool, cancel: CancellationToken) {
+async fn run_download(
+    shared: Shared,
+    id: String,
+    accept_ranges: bool,
+    cancel: CancellationToken,
+    _done_tx: oneshot::Sender<()>,
+) {
     let file = match open_part(&shared, &id).await {
         Ok(file) => file,
         Err(err) => {
-            mark_failed(&shared, &id, err).await;
-            notify_promote(&shared).await;
+            if is_running(&shared, &id).await {
+                mark_failed(&shared, &id, err).await;
+                notify_promote(&shared).await;
+            }
             return;
         }
     };
@@ -371,25 +487,41 @@ async fn run_download(shared: Shared, id: String, accept_ranges: bool, cancel: C
     }
 
     if let Some(err) = failure {
-        mark_failed(&shared, &id, err).await;
-        notify_promote(&shared).await;
+        if is_running(&shared, &id).await {
+            mark_failed(&shared, &id, err).await;
+            notify_promote(&shared).await;
+        }
         return;
     }
-    if cancelled || cancel.is_cancelled() {
+    if cancelled || cancel.is_cancelled() || !is_running(&shared, &id).await {
         return;
     }
     if !all_pieces_received(&shared, &id).await {
-        mark_failed(&shared, &id, DlError::Net("分块未全部完成".to_string())).await;
-        notify_promote(&shared).await;
+        if is_running(&shared, &id).await {
+            mark_failed(&shared, &id, DlError::Net("分块未全部完成".to_string())).await;
+            notify_promote(&shared).await;
+        }
         return;
     }
-    if let Err(err) = finish_file(&shared, &id, file).await {
-        mark_failed(&shared, &id, err).await;
-        notify_promote(&shared).await;
-        return;
+    match finish_file(&shared, &id, file, &cancel).await {
+        Ok(true) => notify_promote(&shared).await,
+        Ok(false) => {}
+        Err(err) => {
+            if is_running(&shared, &id).await {
+                mark_failed(&shared, &id, err).await;
+                notify_promote(&shared).await;
+            }
+        }
     }
-    mark_completed(&shared, &id).await;
-    notify_promote(&shared).await;
+}
+
+async fn is_running(shared: &Shared, id: &str) -> bool {
+    let state = shared.lock().await;
+    state
+        .tasks
+        .iter()
+        .find(|task| task.id == id)
+        .is_some_and(|task| task.status == TaskStatus::Running)
 }
 
 async fn download_worker(
@@ -680,7 +812,8 @@ async fn finish_file(
     shared: &Shared,
     id: &str,
     file: Arc<Mutex<tokio::fs::File>>,
-) -> Result<(), DlError> {
+    cancel: &CancellationToken,
+) -> Result<bool, DlError> {
     {
         let guard = file.lock().await;
         guard
@@ -691,23 +824,39 @@ async fn finish_file(
     drop(file);
     let paths = {
         let state = shared.lock().await;
-        state.tasks.iter().find(|task| task.id == id).map(|task| {
-            (
-                PathBuf::from(&task.part_path),
-                PathBuf::from(&task.final_path),
-            )
-        })
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let Some(task) = state.tasks.iter().find(|task| task.id == id) else {
+            return Err(DlError::Disk("任务不存在".to_string()));
+        };
+        if task.status != TaskStatus::Running {
+            return Ok(false);
+        }
+        Some((
+            PathBuf::from(&task.part_path),
+            PathBuf::from(&task.final_path),
+        ))
     };
     let Some((part_path, final_path)) = paths else {
-        return Err(DlError::Disk("任务不存在".to_string()));
+        return Ok(false);
     };
-    tokio::fs::rename(part_path, final_path)
+    tokio::fs::rename(&part_path, &final_path)
         .await
-        .map_err(|err| DlError::Disk(err.to_string()))
-}
+        .map_err(|err| DlError::Disk(err.to_string()))?;
 
-async fn mark_completed(shared: &Shared, id: &str) {
     let mut state = shared.lock().await;
+    let still_running = !cancel.is_cancelled()
+        && state
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .is_some_and(|task| task.status == TaskStatus::Running);
+    if !still_running {
+        drop(state);
+        let _ = tokio::fs::rename(&final_path, &part_path).await;
+        return Ok(false);
+    }
     if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
         if task.total_bytes.is_none() {
             task.total_bytes = Some(task.bytes_received());
@@ -716,6 +865,7 @@ async fn mark_completed(shared: &Shared, id: &str) {
         task.error = None;
     }
     let _ = save_tasks(&state.state_path, &state.tasks);
+    Ok(true)
 }
 
 async fn mark_failed(shared: &Shared, id: &str, err: DlError) {

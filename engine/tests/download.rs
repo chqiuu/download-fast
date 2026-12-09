@@ -5,7 +5,6 @@ use engine::model::{Piece, Task, TaskStatus};
 use engine::store::save_tasks;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::test]
 async fn ftp_does_not_create_a_task() {
@@ -89,12 +88,38 @@ async fn ranged_eight_mib_matches_hash() {
 }
 
 #[tokio::test]
+async fn pause_then_resume_matches_hash() {
+    let body = (0..8 * 1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let server = common::TestServer::spawn(body.clone(), "slow").await;
+    let (engine, dir) = common::test_engine().await;
+    let created = engine
+        .add_task(&format!("{}/slow.bin", server.base))
+        .await
+        .unwrap();
+    common::wait_until(&engine, &created.id, |t| t.bytes_received > 0).await;
+    engine.pause_task(&created.id).await.unwrap();
+    let paused = common::wait_until(&engine, &created.id, |t| {
+        t.status == engine::model::TaskStatus::Paused
+    })
+    .await;
+    assert!(paused.bytes_received > 0);
+    assert!(paused.bytes_received < body.len() as u64);
+    engine.resume_task(&created.id).await.unwrap();
+    let done = common::wait_status(&engine, "completed").await;
+    let saved = fs::read(dir.join("downloads").join(&done.filename)).unwrap();
+    assert_eq!(
+        Sha256::digest(&saved).as_slice(),
+        Sha256::digest(&body).as_slice()
+    );
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn persisted_running_tasks_do_not_block_new_download() {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("download-fast-run-{n}"));
+    let dir = common::scratch_dir();
     let downloads = dir.join("downloads");
     fs::create_dir_all(&downloads).unwrap();
     fs::create_dir_all(dir.join("state")).unwrap();
