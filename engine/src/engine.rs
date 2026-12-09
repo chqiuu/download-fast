@@ -49,6 +49,10 @@ enum Cmd {
         id: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    Remove {
+        id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Promote,
 }
 
@@ -87,6 +91,7 @@ struct PieceView {
     received: u64,
     etag: Option<String>,
     status: TaskStatus,
+    total_bytes: Option<u64>,
 }
 
 enum Transfer {
@@ -102,6 +107,7 @@ enum WorkerExit {
 enum DlError {
     Net(String),
     Disk(String),
+    SegmentMismatch,
 }
 
 impl Engine {
@@ -186,6 +192,18 @@ impl Engine {
         reply_rx.await.map_err(|_| "引擎已关闭".to_string())?
     }
 
+    pub async fn remove_task(&self, id: &str) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Remove {
+                id: id.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "引擎已关闭".to_string())?;
+        reply_rx.await.map_err(|_| "引擎已关闭".to_string())?
+    }
+
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -249,6 +267,10 @@ async fn run_loop(shared: Shared, mut rx: mpsc::Receiver<Cmd>) {
             }
             Cmd::Resume { id, reply } => {
                 let result = handle_resume(&shared, id).await;
+                let _ = reply.send(result);
+            }
+            Cmd::Remove { id, reply } => {
+                let result = handle_remove(&shared, id).await;
                 let _ = reply.send(result);
             }
             Cmd::Promote => promote(shared.clone()).await,
@@ -428,6 +450,49 @@ async fn handle_resume(shared: &Shared, id: String) -> Result<(), String> {
         save_tasks(&state.state_path, &state.tasks)?;
     }
     promote(shared.clone()).await;
+    Ok(())
+}
+
+async fn handle_remove(shared: &Shared, id: String) -> Result<(), String> {
+    let waiter = {
+        let mut state = shared.lock().await;
+        let running = state
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .map(|task| task.status == TaskStatus::Running);
+        let Some(running) = running else {
+            return Err("任务不存在".to_string());
+        };
+        if running {
+            state.inflight.get_mut(&id).and_then(|job| {
+                job.token.cancel();
+                job.done.take()
+            })
+        } else {
+            None
+        }
+    };
+    if let Some(waiter) = waiter {
+        let _ = waiter.await;
+    }
+
+    let mut state = shared.lock().await;
+    let Some(index) = state.tasks.iter().position(|task| task.id == id) else {
+        return Err("任务不存在".to_string());
+    };
+    if state.tasks[index].status != TaskStatus::Completed {
+        match std::fs::remove_file(&state.tasks[index].part_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("磁盘写入失败：{err}")),
+        }
+    }
+    state.tasks.remove(index);
+    state.accept_ranges.remove(&id);
+    state.started.remove(&id);
+    state.inflight.remove(&id);
+    save_tasks(&state.state_path, &state.tasks)?;
     Ok(())
 }
 
@@ -753,6 +818,10 @@ async fn download_worker(
                     cancel.cancel();
                     return Err(err);
                 }
+                Err(DlError::SegmentMismatch) => {
+                    cancel.cancel();
+                    return Err(DlError::SegmentMismatch);
+                }
                 Err(DlError::Net(msg)) => {
                     if cancel.is_cancelled() {
                         return Ok(WorkerExit::Cancelled);
@@ -862,6 +931,7 @@ async fn transfer(
     let mut received = info.received;
     let request_start = info.start + received;
     let ranged = info.end.is_some() && accept_ranges;
+    let mut sent_range = false;
     if !ranged {
         let part_len = {
             let guard = file.lock().await;
@@ -886,6 +956,7 @@ async fn transfer(
             return Ok(Transfer::Done);
         }
         request = request.header(RANGE, format!("bytes={request_start}-{last}"));
+        sent_range = true;
         if let Some(etag) = &info.etag {
             request = request.header(IF_RANGE, etag);
         }
@@ -904,7 +975,15 @@ async fn transfer(
     };
 
     let status = response.status();
-    if ranged {
+    if sent_range {
+        let end_is_whole_file = matches!(
+            (info.end, info.total_bytes),
+            (Some(end), Some(total)) if end == total
+        );
+        if status == StatusCode::OK && (received > 0 || info.start > 0 || !end_is_whole_file) {
+            cancel.cancel();
+            return Err(DlError::SegmentMismatch);
+        }
         if status != StatusCode::PARTIAL_CONTENT {
             return Err(DlError::Net(format!("服务器返回 {}", status.as_u16())));
         }
@@ -984,6 +1063,7 @@ async fn load_piece(shared: &Shared, id: &str, index: usize) -> Option<PieceView
         received: piece.received,
         etag: task.etag.clone(),
         status: task.status.clone(),
+        total_bytes: task.total_bytes,
     })
 }
 
@@ -1077,6 +1157,7 @@ async fn mark_failed(shared: &Shared, id: &str, err: DlError) {
     let message = match err {
         DlError::Net(msg) => format!("下载失败：{msg}"),
         DlError::Disk(msg) => format!("磁盘写入失败：{msg}"),
+        DlError::SegmentMismatch => "服务器未按分段响应或文件已变化，请重新下载".to_string(),
     };
     let mut state = shared.lock().await;
     if state.shutting_down.load(Ordering::SeqCst) {

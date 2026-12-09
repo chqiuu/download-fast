@@ -1,11 +1,12 @@
 use engine::engine::{Engine, EngineConfig};
 use engine::model::{TaskSnapshot, TaskStatus};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 pub struct TestServer {
     pub base: String,
@@ -71,6 +72,119 @@ impl TestServer {
         Self {
             base: format!("http://127.0.0.1:{port}"),
         }
+    }
+
+    #[allow(dead_code)]
+    pub async fn spawn_flip200(body: Vec<u8>) -> (Self, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_task = flag.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                let flag = flag_task.clone();
+                tokio::spawn(async move {
+                    let (is_head, range) = read_request(&mut socket).await;
+                    if is_head {
+                        let _ = socket.write_all(&head_meta(body.len())).await;
+                        return;
+                    }
+                    let flip = flag.load(Ordering::SeqCst);
+                    if range.is_some() && !flip {
+                        let response = ranged(&body, range.as_deref());
+                        write_slow(&mut socket, &response).await;
+                        return;
+                    }
+                    let response = full(&body, true);
+                    let _ = socket.write_all(&response).await;
+                });
+            }
+        });
+        (
+            Self {
+                base: format!("http://127.0.0.1:{port}"),
+            },
+            flag,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub async fn spawn_hang(body: Vec<u8>) -> (Self, Arc<Notify>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let release = Arc::new(Notify::new());
+        let release_task = release.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                let release = release_task.clone();
+                tokio::spawn(async move {
+                    let (is_head, range) = read_request(&mut socket).await;
+                    if is_head {
+                        let _ = socket.write_all(&head_meta(body.len())).await;
+                        return;
+                    }
+                    let response = if range.is_some() {
+                        ranged(&body, range.as_deref())
+                    } else {
+                        full(&body, true)
+                    };
+                    let (headers, payload) = split_http(response);
+                    let _ = socket.write_all(&headers).await;
+                    release.notified().await;
+                    let _ = socket.write_all(&payload).await;
+                });
+            }
+        });
+        (
+            Self {
+                base: format!("http://127.0.0.1:{port}"),
+            },
+            release,
+        )
+    }
+}
+
+#[allow(dead_code)]
+async fn read_request(socket: &mut tokio::net::TcpStream) -> (bool, Option<String>) {
+    let mut buf = vec![0u8; 8192];
+    let n = socket.read(&mut buf).await.unwrap_or(0);
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let head = text.lines().next().unwrap_or("");
+    let is_head = head.starts_with("HEAD ");
+    let range = text.lines().find_map(|line| {
+        let rest = line
+            .strip_prefix("Range:")
+            .or_else(|| line.strip_prefix("range:"))?;
+        Some(rest.trim().to_string())
+    });
+    (is_head, range)
+}
+
+#[allow(dead_code)]
+fn head_meta(len: usize) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+#[allow(dead_code)]
+fn split_http(mut response: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    match response.windows(4).position(|window| window == b"\r\n\r\n") {
+        Some(pos) => {
+            let split = pos + 4;
+            let body = response.split_off(split);
+            (response, body)
+        }
+        None => (response, Vec::new()),
     }
 }
 

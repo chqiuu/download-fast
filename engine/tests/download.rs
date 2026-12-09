@@ -394,6 +394,68 @@ async fn missing_accept_ranges_is_reprobed() {
     let _ = fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn resume_with_200_does_not_grow_part() {
+    let body = vec![9u8; 8 * 1024 * 1024];
+    let (server, flag) = common::TestServer::spawn_flip200(body).await;
+    let (engine, dir) = common::test_engine().await;
+    let created = engine
+        .add_task(&format!("{}/flip.bin", server.base))
+        .await
+        .unwrap();
+    let mid = common::wait_until(&engine, &created.id, |t| t.bytes_received > 0).await;
+    engine.pause_task(&created.id).await.unwrap();
+    let part = dir.join("downloads").join(format!("{}.part", mid.filename));
+    let len_before = fs::metadata(&part).unwrap().len();
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    engine.resume_task(&created.id).await.unwrap();
+    let failed = common::wait_status(&engine, "failed").await;
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("服务器未按分段响应或文件已变化，请重新下载")
+    );
+    assert_eq!(fs::metadata(&part).unwrap().len(), len_before);
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn third_task_stays_queued_until_a_slot_frees() {
+    let body = vec![3u8; 1024];
+    let (server, release) = common::TestServer::spawn_hang(body).await;
+    let (engine, dir) = common::test_engine().await;
+    let a = engine
+        .add_task(&format!("{}/a.bin", server.base))
+        .await
+        .unwrap();
+    let b = engine
+        .add_task(&format!("{}/b.bin", server.base))
+        .await
+        .unwrap();
+    let c = engine
+        .add_task(&format!("{}/c.bin", server.base))
+        .await
+        .unwrap();
+    common::wait_until(&engine, &a.id, |t| {
+        t.status == engine::model::TaskStatus::Running
+    })
+    .await;
+    common::wait_until(&engine, &b.id, |t| {
+        t.status == engine::model::TaskStatus::Running
+    })
+    .await;
+    let third = common::wait_until(&engine, &c.id, |t| {
+        t.status == engine::model::TaskStatus::Queued
+    })
+    .await;
+    assert_eq!(third.status, engine::model::TaskStatus::Queued);
+    engine.remove_task(&c.id).await.unwrap();
+    assert!(engine.list_tasks().await.iter().all(|t| t.id != c.id));
+    release.notify_waiters();
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn stale_running(id: &str, downloads: &std::path::Path, created_at_ms: u64) -> Task {
     Task {
         id: id.to_string(),
