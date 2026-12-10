@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#7c3aed">
+  <title>调研 — 文档索引</title>
+  <style>
+    :root {
+      --bg: #f6f3fb;
+      --ink: #1e1630;
+      --muted: #6b6280;
+      --line: #ece6f5;
+      --card: #ffffff;
+      --radius: 18px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Avenir Next", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 24px clamp(16px, 4vw, 40px) 64px;
+    }
+    header.hero {
+      background: linear-gradient(135deg, #7c3aed, #ec4899);
+      color: #fff;
+      border-radius: var(--radius);
+      padding: 28px 24px 22px;
+      box-shadow: 0 16px 40px rgba(124, 58, 237, 0.25);
+    }
+    header.hero h1 { margin: 0 0 8px; font-size: clamp(28px, 5vw, 36px); }
+    header.hero p { margin: 0; opacity: 0.92; }
+    .back {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      margin: 16px 0;
+      color: #6d28d9;
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .card {
+      background: var(--card);
+      border-radius: var(--radius);
+      box-shadow: 0 10px 30px rgba(30, 22, 48, 0.06);
+      padding: 8px;
+    }
+    .tbl-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 640px; }
+    th, td {
+      text-align: left;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: middle;
+    }
+    th { color: var(--muted); font-size: 13px; font-weight: 600; }
+    tr:last-child td { border-bottom: 0; }
+    td a {
+      color: var(--ink);
+      text-decoration: none;
+      font-weight: 600;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+    }
+    td a:hover { color: #7c3aed; }
+    .desc { color: var(--muted); }
+    @media print {
+      body { background: #fff; }
+      header.hero { box-shadow: none; color: #000; background: #fff; border: 1px solid #ddd; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <h1>调研</h1>
+      <p>共 1 个文件 | 更新于 2026-12-09 15:06</p>
+    </header>
+    <a class="back" href="../index.html">← 返回上级</a>
+    <section class="card">
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>文件名</th>
+              <th>描述</th>
+              <th>大小</th>
+              <th>更新时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><a href="./tdm-fast快速下载原理-202612091506.html">📄 tdm-fast快速下载原理-202612091506.html</a></td>
+              <td class="desc">TDM Fast 分段下载原理调研</td>
+              <td>18.9 KB</td>
+              <td>2026-12-09 15:06</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</body>
+</html>
