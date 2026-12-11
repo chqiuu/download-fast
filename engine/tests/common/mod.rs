@@ -2,7 +2,7 @@ use engine::engine::{Engine, EngineConfig};
 use engine::model::{TaskSnapshot, TaskStatus};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -51,6 +51,7 @@ impl TestServer {
                     }
                     let mut response = match mode {
                         "missing" => b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope".to_vec(),
+                        "expired" => b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 32\r\nConnection: close\r\n\r\nAuth failed: credentials expired".to_vec(),
                         "head405" if is_head => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                         "head405" => ranged(&body, range.as_deref()),
                         "nobody" | "drop-partial" | "slow-nobody" => full(&body, false),
@@ -150,6 +151,79 @@ impl TestServer {
             release,
         )
     }
+
+    /// 起点等于 `slow_start` 的分段慢慢写，其余立刻写完。记录每个 GET 的 Range 起点。
+    #[allow(dead_code)]
+    pub async fn spawn_slow_after(body: Vec<u8>, slow_start: u64) -> (Self, Arc<Mutex<Vec<u64>>>) {
+        Self::spawn_logged(body, Logged::SlowAfter(slow_start)).await
+    }
+
+    /// 第一次从 0 开始的 GET 先写 32 KiB，然后停 60 秒。后续 Range 立刻写完。
+    #[allow(dead_code)]
+    pub async fn spawn_stall_first(body: Vec<u8>) -> (Self, Arc<Mutex<Vec<u64>>>) {
+        Self::spawn_logged(body, Logged::StallFirst).await
+    }
+
+    #[allow(dead_code)]
+    async fn spawn_logged(body: Vec<u8>, mode: Logged) -> (Self, Arc<Mutex<Vec<u64>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let ranges_task = ranges.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                let ranges = ranges_task.clone();
+                let mode = mode.clone();
+                tokio::spawn(async move {
+                    let (is_head, range) = read_request(&mut socket).await;
+                    if is_head {
+                        let _ = socket.write_all(&head_meta(body.len())).await;
+                        return;
+                    }
+                    let start = range_start(range.as_deref()).unwrap_or(0);
+                    ranges.lock().unwrap().push(start);
+                    let response = if range.is_some() {
+                        ranged(&body, range.as_deref())
+                    } else {
+                        full(&body, true)
+                    };
+                    match mode {
+                        Logged::SlowAfter(slow_start) if start == slow_start => {
+                            write_slow(&mut socket, &response).await;
+                        }
+                        Logged::StallFirst if start == 0 => {
+                            let (headers, payload) = split_http(response);
+                            let _ = socket.write_all(&headers).await;
+                            let prefix = (32 * 1024).min(payload.len());
+                            let _ = socket.write_all(&payload[..prefix]).await;
+                            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                            let _ = socket.write_all(&payload[prefix..]).await;
+                        }
+                        _ => {
+                            let _ = socket.write_all(&response).await;
+                        }
+                    }
+                });
+            }
+        });
+        (
+            Self {
+                base: format!("http://127.0.0.1:{port}"),
+            },
+            ranges,
+        )
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+enum Logged {
+    SlowAfter(u64),
+    StallFirst,
 }
 
 #[allow(dead_code)]
@@ -218,6 +292,17 @@ fn full(body: &[u8], ranges: bool) -> Vec<u8> {
     let mut out = headers("HTTP/1.1 200 OK", &extra, body.len());
     out.extend_from_slice(body);
     out
+}
+
+#[allow(dead_code)]
+fn range_start(range: Option<&str>) -> Option<u64> {
+    let spec = range?.strip_prefix("bytes=")?;
+    let start = spec.split('-').next()?.trim();
+    if start.is_empty() {
+        Some(0)
+    } else {
+        start.parse().ok()
+    }
 }
 
 fn ranged(body: &[u8], range: Option<&str>) -> Vec<u8> {

@@ -8,6 +8,7 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
 
 use crate::filename::sanitize_filename;
+use crate::model::MAX_CONNECTIONS;
 
 #[derive(Debug)]
 pub struct Probe {
@@ -19,6 +20,15 @@ pub struct Probe {
 }
 
 pub fn http_client() -> Client {
+    build_client(MAX_CONNECTIONS)
+}
+
+/// 不复用空闲连接。卡住重试和切出来的新段用它，避免拿到刚才那条变慢的连接。
+pub fn fresh_http_client() -> Client {
+    build_client(0)
+}
+
+fn build_client(idle_per_host: usize) -> Client {
     Client::builder()
         .redirect(Policy::limited(10))
         .connect_timeout(Duration::from_secs(15))
@@ -26,21 +36,32 @@ pub fn http_client() -> Client {
         .no_brotli()
         .no_deflate()
         .use_rustls_tls()
+        // 大文件分段下载用多条 HTTP/1.1 连接。HTTP/2 会把这些请求复用到同一条 TCP 上，速度上不去。
+        .http1_only()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(idle_per_host)
         .build()
         .expect("构建 HTTP 客户端失败")
 }
 
 pub async fn probe(client: &Client, url: &str) -> Result<Probe, String> {
     let head = client.head(url).send().await;
-    let (response, from_head) = match head {
+    let (mut response, mut from_head) = match head {
         Ok(response) if rejected_head(response.status()) => (range_get(client, url).await?, false),
         Ok(response) => (response, true),
         Err(_) => (range_get(client, url).await?, false),
     };
 
-    let status = response.status();
+    let mut status = response.status();
+    // 有些签名链接拒绝 HEAD，原因写在随后的 GET 正文里。只再请求 1 个字节，避免把大文件读进来。
+    if status.as_u16() >= 400 && from_head {
+        response = range_get(client, url).await?;
+        status = response.status();
+        from_head = false;
+    }
     if status.as_u16() >= 400 {
-        return Err(server_status(status));
+        let detail = short_error_text(response).await;
+        return Err(server_status(status, &detail));
     }
 
     let headers = response.headers().clone();
@@ -56,7 +77,8 @@ pub async fn probe(client: &Client, url: &str) -> Result<Probe, String> {
         let ranged = range_get(client, url).await?;
         let ranged_status = ranged.status();
         if ranged_status.as_u16() >= 400 {
-            return Err(server_status(ranged_status));
+            let detail = short_error_text(ranged).await;
+            return Err(server_status(ranged_status, &detail));
         }
         let ranged_headers = ranged.headers().clone();
         final_url = ranged.url().to_string();
@@ -85,8 +107,39 @@ fn rejected_head(status: StatusCode) -> bool {
     status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_IMPLEMENTED
 }
 
-fn server_status(status: StatusCode) -> String {
-    format!("服务器返回 {}", status.as_u16())
+fn server_status(status: StatusCode, detail: &str) -> String {
+    if detail.is_empty() {
+        format!("服务器返回 {}", status.as_u16())
+    } else {
+        format!("服务器返回 {}：{detail}", status.as_u16())
+    }
+}
+
+async fn short_error_text(mut response: Response) -> String {
+    let mut buf = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while buf.len() < 256 {
+        let rest = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rest.is_zero() {
+            break;
+        }
+        let chunk = match tokio::time::timeout(rest, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            _ => break,
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        let room = 256 - buf.len();
+        let take = chunk.len().min(room);
+        buf.extend_from_slice(&chunk[..take]);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed.chars().any(|ch| ch.is_control()) {
+        return String::new();
+    }
+    collapsed.chars().take(120).collect()
 }
 
 async fn range_get(client: &Client, url: &str) -> Result<Response, String> {

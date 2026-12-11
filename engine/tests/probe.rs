@@ -28,3 +28,10 @@ async fn missing_file_is_an_error() {
     let err = probe(&http_client(), &server.base).await.unwrap_err();
     assert!(err.contains("404"), "{err}");
 }
+
+#[tokio::test]
+async fn forbidden_error_includes_short_body() {
+    let server = common::TestServer::spawn(Vec::new(), "expired").await;
+    let err = probe(&http_client(), &server.base).await.unwrap_err();
+    assert_eq!(err, "服务器返回 403：Auth failed: credentials expired");
+}

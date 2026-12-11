@@ -559,3 +559,138 @@ async fn running_task_emits_speed() {
     engine.shutdown().await;
     let _ = fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn idle_worker_splits_a_large_remainder() {
+    let head = 64 * 1024;
+    let total = head + 16 * 1024 * 1024;
+    let body = (0..total).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let (server, ranges) = common::TestServer::spawn_slow_after(body.clone(), head as u64).await;
+    let dir = common::scratch_dir();
+    fs::create_dir_all(dir.join("downloads")).unwrap();
+    fs::create_dir_all(dir.join("state")).unwrap();
+    let part = dir.join("downloads").join("split.bin.part");
+    let final_path = dir.join("downloads").join("split.bin");
+    fs::File::create(&part).unwrap().set_len(total as u64).unwrap();
+    save_tasks(
+        &dir.join("state").join("tasks.json"),
+        &[Task {
+            id: "split-1".into(),
+            url: format!("{}/split.bin", server.base),
+            filename: "split.bin".into(),
+            part_path: part.to_string_lossy().into_owned(),
+            final_path: final_path.to_string_lossy().into_owned(),
+            status: TaskStatus::Running,
+            error: None,
+            total_bytes: Some(total as u64),
+            etag: None,
+            created_at_ms: 1,
+            pieces: vec![
+                Piece {
+                    start: 0,
+                    end: Some(head as u64),
+                    received: 0,
+                },
+                Piece {
+                    start: head as u64,
+                    end: Some(total as u64),
+                    received: 0,
+                },
+            ],
+            accept_ranges: Some(true),
+        }],
+    )
+    .unwrap();
+    let engine = Engine::open(EngineConfig {
+        download_dir: dir.join("downloads"),
+        state_path: dir.join("state").join("tasks.json"),
+    })
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(task) = engine
+            .list_tasks()
+            .await
+            .into_iter()
+            .find(|task| task.id == "split-1")
+        {
+            if task.status == TaskStatus::Failed {
+                panic!("任务失败: {:?}", task.error);
+            }
+            if task.status == TaskStatus::Completed {
+                break;
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!(
+                "切分下载超时, ranges={:?}",
+                ranges.lock().unwrap().clone()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let saved = fs::read(&final_path).unwrap();
+    assert_eq!(
+        Sha256::digest(&saved).as_slice(),
+        Sha256::digest(&body).as_slice()
+    );
+    let starts = ranges.lock().unwrap().clone();
+    assert!(
+        starts.iter().any(|start| *start != 0 && *start != head as u64),
+        "应切开大段后从中间续传，实际 Range 起点 {starts:?}"
+    );
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn stalled_connection_resumes_on_a_new_request() {
+    let total = 1024 * 1024;
+    let body = (0..total).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let (server, ranges) = common::TestServer::spawn_stall_first(body.clone()).await;
+    let (engine, dir) = common::test_engine().await;
+    let started = tokio::time::Instant::now();
+    let created = engine
+        .add_task(&format!("{}/stall.bin", server.base))
+        .await
+        .unwrap();
+    let deadline = started + std::time::Duration::from_secs(22);
+    loop {
+        if let Some(task) = engine
+            .list_tasks()
+            .await
+            .into_iter()
+            .find(|task| task.id == created.id)
+        {
+            if task.status == TaskStatus::Failed {
+                panic!("任务失败: {:?}", task.error);
+            }
+            if task.status == TaskStatus::Completed {
+                break;
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!(
+                "卡住后续传超时, ranges={:?}",
+                ranges.lock().unwrap().clone()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(22),
+        "应在 15 秒无数据后换连接，而不是干等到原连接恢复"
+    );
+    let saved = fs::read(dir.join("downloads").join(&created.filename)).unwrap();
+    assert_eq!(
+        Sha256::digest(&saved).as_slice(),
+        Sha256::digest(&body).as_slice()
+    );
+    let starts = ranges.lock().unwrap().clone();
+    assert!(
+        starts.iter().any(|start| *start > 0),
+        "卡住后应从已收到的位置重开请求，实际 Range 起点 {starts:?}"
+    );
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}

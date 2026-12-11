@@ -53,9 +53,55 @@ pub struct TaskSnapshot {
 }
 
 pub const MIN_PIECE: u64 = 4 * 1024 * 1024;
-pub const MAX_CONNECTIONS: usize = 16;
+pub const MAX_CONNECTIONS: usize = 32;
 pub const MAX_PIECES: usize = 256;
 pub const MAX_ACTIVE_TASKS: usize = 2;
+/// 在途分段剩余超过这个长度时，空闲连接才把它一分为二。
+pub const MIN_SPLIT_REMAINING: u64 = 8 * 1024 * 1024;
+
+/// 从游标之前仍在下载的分段里，把剩余最多的一段从中间切开。
+/// 新段追加在末尾，返回它的下标。剩余不超过 [`MIN_SPLIT_REMAINING`] 时不切。
+pub fn split_largest_remainder(pieces: &mut Vec<Piece>, cursor: usize) -> Option<usize> {
+    let mut best: Option<(usize, u64)> = None;
+    for (index, piece) in pieces.iter().enumerate().take(cursor) {
+        let Some(end) = piece.end else {
+            continue;
+        };
+        if end < piece.start {
+            continue;
+        }
+        let len = end - piece.start;
+        if piece.received >= len {
+            continue;
+        }
+        let remaining = len - piece.received;
+        if remaining <= MIN_SPLIT_REMAINING {
+            continue;
+        }
+        if best.is_none_or(|(_, have)| remaining > have) {
+            best = Some((index, remaining));
+        }
+    }
+    let (index, remaining) = best?;
+    let piece = &pieces[index];
+    let end = piece.end?;
+    let tail = remaining / 2;
+    let head = remaining - tail;
+    if head == 0 || tail == 0 {
+        return None;
+    }
+    let split_at = piece.start + piece.received + head;
+    if split_at <= piece.start + piece.received || split_at >= end {
+        return None;
+    }
+    pieces[index].end = Some(split_at);
+    pieces.push(Piece {
+        start: split_at,
+        end: Some(end),
+        received: 0,
+    });
+    Some(pieces.len() - 1)
+}
 
 pub fn plan_pieces(total_bytes: Option<u64>, accept_ranges: bool) -> Vec<Piece> {
     let Some(total) = total_bytes else {
@@ -158,5 +204,65 @@ mod tests {
             cursor = piece.end.unwrap();
         }
         assert_eq!(connection_count(&pieces), MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn idle_split_halves_the_largest_in_flight_remainder() {
+        let start = 64 * 1024;
+        let received = 1024 * 1024;
+        let end = start + received + 16 * 1024 * 1024;
+        let mut pieces = vec![
+            Piece {
+                start: 0,
+                end: Some(start),
+                received: start,
+            },
+            Piece {
+                start,
+                end: Some(end),
+                received,
+            },
+        ];
+        let cursor = pieces.len();
+        let index = split_largest_remainder(&mut pieces, cursor).unwrap();
+        assert_eq!(index, 2);
+        let remaining = end - (start + received);
+        let split_at = start + received + (remaining - remaining / 2);
+        assert_eq!(pieces[1].end, Some(split_at));
+        assert_eq!(
+            pieces[2],
+            Piece {
+                start: split_at,
+                end: Some(end),
+                received: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn idle_split_leaves_short_or_unclaimed_pieces() {
+        let mut short = vec![Piece {
+            start: 0,
+            end: Some(MIN_SPLIT_REMAINING),
+            received: 0,
+        }];
+        let cursor = short.len();
+        assert!(split_largest_remainder(&mut short, cursor).is_none());
+        assert_eq!(short.len(), 1);
+
+        let mut unclaimed = vec![
+            Piece {
+                start: 0,
+                end: Some(100),
+                received: 100,
+            },
+            Piece {
+                start: 100,
+                end: Some(100 + 16 * 1024 * 1024),
+                received: 0,
+            },
+        ];
+        assert!(split_largest_remainder(&mut unclaimed, 1).is_none());
+        assert_eq!(unclaimed.len(), 2);
     }
 }

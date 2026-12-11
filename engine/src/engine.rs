@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
+use reqwest::header::{CONNECTION, CONTENT_RANGE, IF_RANGE, RANGE};
 use reqwest::StatusCode;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
@@ -15,8 +15,10 @@ use uuid::Uuid;
 
 use crate::filename::allocate_paths;
 pub use crate::model::TaskSnapshot;
-use crate::model::{connection_count, plan_pieces, Task, TaskStatus, MAX_ACTIVE_TASKS};
-use crate::probe::{http_client, probe};
+use crate::model::{
+    connection_count, plan_pieces, split_largest_remainder, Task, TaskStatus, MAX_ACTIVE_TASKS,
+};
+use crate::probe::{fresh_http_client, http_client, probe};
 use crate::store::{load_tasks, save_tasks};
 use crate::urlcheck::validate_url;
 
@@ -64,6 +66,7 @@ struct State {
     download_dir: PathBuf,
     state_path: PathBuf,
     client: reqwest::Client,
+    fresh_client: reqwest::Client,
     cancel: CancellationToken,
     shutting_down: Arc<AtomicBool>,
     inflight: HashMap<String, Inflight>,
@@ -100,6 +103,12 @@ struct PieceView {
 enum Transfer {
     Done,
     Cancelled,
+    Stalled,
+}
+
+struct Assignment {
+    index: usize,
+    fresh: bool,
 }
 
 enum WorkerExit {
@@ -246,6 +255,7 @@ impl State {
             download_dir: config.download_dir,
             state_path: config.state_path,
             client: http_client(),
+            fresh_client: fresh_http_client(),
             cancel: CancellationToken::new(),
             shutting_down: Arc::new(AtomicBool::new(false)),
             inflight: HashMap::new(),
@@ -959,21 +969,43 @@ async fn download_worker(
         if cancel.is_cancelled() {
             return Ok(WorkerExit::Cancelled);
         }
-        let Some(index) = claim_piece(&shared, &id, &next).await else {
+        let Some(assignment) = claim_piece(&shared, &id, &next).await else {
             return Ok(WorkerExit::Finished);
         };
-        let mut last_error = String::from("未知错误");
-        let mut finished = false;
-        for _ in 0..3 {
+        let mut fresh = assignment.fresh;
+        let mut net_failures = 0;
+        let mut stalls_without_progress = 0;
+        loop {
             if cancel.is_cancelled() {
                 return Ok(WorkerExit::Cancelled);
             }
-            match transfer(&shared, &id, index, accept_ranges, &cancel, &file).await {
-                Ok(Transfer::Done) => {
-                    finished = true;
-                    break;
-                }
+            let before = piece_received(&shared, &id, assignment.index).await;
+            match transfer(
+                &shared,
+                &id,
+                assignment.index,
+                accept_ranges,
+                &cancel,
+                &file,
+                fresh,
+            )
+            .await
+            {
+                Ok(Transfer::Done) => break,
                 Ok(Transfer::Cancelled) => return Ok(WorkerExit::Cancelled),
+                Ok(Transfer::Stalled) => {
+                    fresh = true;
+                    let after = piece_received(&shared, &id, assignment.index).await;
+                    if after > before {
+                        stalls_without_progress = 0;
+                    } else {
+                        stalls_without_progress += 1;
+                        if stalls_without_progress >= 3 {
+                            cancel.cancel();
+                            return Err(DlError::Net("等待数据超时".to_string()));
+                        }
+                    }
+                }
                 Err(err @ DlError::Disk(_)) => {
                     cancel.cancel();
                     return Err(err);
@@ -986,38 +1018,53 @@ async fn download_worker(
                     if cancel.is_cancelled() {
                         return Ok(WorkerExit::Cancelled);
                     }
-                    last_error = msg;
+                    fresh = true;
+                    net_failures += 1;
+                    if net_failures >= 3 {
+                        cancel.cancel();
+                        return Err(DlError::Net(msg));
+                    }
                 }
             }
-        }
-        if !finished {
-            if cancel.is_cancelled() {
-                return Ok(WorkerExit::Cancelled);
-            }
-            cancel.cancel();
-            return Err(DlError::Net(last_error));
         }
     }
 }
 
-async fn claim_piece(shared: &Shared, id: &str, next: &Mutex<usize>) -> Option<usize> {
+async fn claim_piece(shared: &Shared, id: &str, next: &Mutex<usize>) -> Option<Assignment> {
     let mut cursor = next.lock().await;
-    let state = shared.lock().await;
-    let task = state.tasks.iter().find(|task| task.id == id)?;
+    let mut state = shared.lock().await;
+    let task = state.tasks.iter_mut().find(|task| task.id == id)?;
     while *cursor < task.pieces.len() {
         let index = *cursor;
         *cursor += 1;
         let piece = &task.pieces[index];
-        match piece.end {
-            Some(end) if end >= piece.start && piece.received < end - piece.start => {
-                return Some(index);
-            }
-            Some(end) if end < piece.start => return Some(index),
-            None => return Some(index),
-            _ => {}
+        let take = match piece.end {
+            Some(end) if end >= piece.start && piece.received < end - piece.start => true,
+            Some(end) if end < piece.start => true,
+            None => true,
+            _ => false,
+        };
+        if take {
+            return Some(Assignment {
+                index,
+                fresh: false,
+            });
         }
     }
-    None
+    let index = split_largest_remainder(&mut task.pieces, *cursor)?;
+    *cursor = task.pieces.len();
+    Some(Assignment { index, fresh: true })
+}
+
+async fn piece_received(shared: &Shared, id: &str, index: usize) -> u64 {
+    let state = shared.lock().await;
+    state
+        .tasks
+        .iter()
+        .find(|task| task.id == id)
+        .and_then(|task| task.pieces.get(index))
+        .map(|piece| piece.received)
+        .unwrap_or(0)
 }
 
 async fn all_pieces_received(shared: &Shared, id: &str) -> bool {
@@ -1066,6 +1113,7 @@ async fn transfer(
     accept_ranges: bool,
     cancel: &CancellationToken,
     file: &Arc<Mutex<tokio::fs::File>>,
+    fresh: bool,
 ) -> Result<Transfer, DlError> {
     let Some(info) = load_piece(shared, id, index).await else {
         return Ok(Transfer::Cancelled);
@@ -1108,8 +1156,18 @@ async fn transfer(
         }
     }
 
-    let client = shared.lock().await.client.clone();
+    let client = {
+        let state = shared.lock().await;
+        if fresh {
+            state.fresh_client.clone()
+        } else {
+            state.client.clone()
+        }
+    };
     let mut request = client.get(&info.url);
+    if fresh {
+        request = request.header(CONNECTION, "close");
+    }
     if let Some(end) = info.end.filter(|_| ranged) {
         let last = end - 1;
         if request_start > last {
@@ -1160,27 +1218,43 @@ async fn transfer(
     }
 
     let mut stream = Box::pin(response.bytes_stream());
+    let mut pending = Vec::with_capacity(WRITE_CHUNK);
     loop {
-        if expected.is_some_and(|expected| received >= expected) {
+        let expected = match piece_expected(shared, id, index).await {
+            Span::Ready(expected) => expected,
+            Span::Cancelled => return Ok(Transfer::Cancelled),
+            Span::Invalid => return Err(DlError::Net("分块范围无效".to_string())),
+        };
+        if pending_reaches(&mut pending, received, expected) {
             break;
         }
+        let have = received + pending.len() as u64;
         let item = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(Transfer::Cancelled),
-            result = tokio::time::timeout(Duration::from_secs(30), stream.next()) => result,
+            result = tokio::time::timeout(STALL_TIMEOUT, stream.next()) => result,
         };
         let chunk = match item {
             Ok(Some(Ok(chunk))) => chunk,
             Ok(Some(Err(err))) => return Err(DlError::Net(err.to_string())),
             Ok(None) => break,
-            Err(_) => return Err(DlError::Net("等待数据超时".to_string())),
+            Err(_) => {
+                let expected = match piece_expected(shared, id, index).await {
+                    Span::Ready(expected) => expected,
+                    Span::Cancelled => return Ok(Transfer::Cancelled),
+                    Span::Invalid => return Err(DlError::Net("分块范围无效".to_string())),
+                };
+                pending_reaches(&mut pending, received, expected);
+                flush_pending(shared, id, index, file, info.start, received, &mut pending).await?;
+                return Ok(Transfer::Stalled);
+            }
         };
         if chunk.is_empty() {
             continue;
         }
         let mut bytes = chunk.as_ref();
         if let Some(expected) = expected {
-            let room = expected.saturating_sub(received);
+            let room = expected.saturating_sub(have);
             if room == 0 {
                 break;
             }
@@ -1188,28 +1262,107 @@ async fn transfer(
                 bytes = &bytes[..room as usize];
             }
         }
-        let pos = info.start + received;
-        {
-            let mut guard = file.lock().await;
-            guard
-                .seek(SeekFrom::Start(pos))
-                .await
-                .map_err(|err| DlError::Disk(err.to_string()))?;
-            guard
-                .write_all(bytes)
-                .await
-                .map_err(|err| DlError::Disk(err.to_string()))?;
+        pending.extend_from_slice(bytes);
+        if pending.len() >= WRITE_CHUNK {
+            let expected = match piece_expected(shared, id, index).await {
+                Span::Ready(expected) => expected,
+                Span::Cancelled => return Ok(Transfer::Cancelled),
+                Span::Invalid => return Err(DlError::Net("分块范围无效".to_string())),
+            };
+            pending_reaches(&mut pending, received, expected);
+            received = flush_pending(shared, id, index, file, info.start, received, &mut pending)
+                .await?;
         }
-        received += bytes.len() as u64;
-        set_received(shared, id, index, received).await;
     }
+    let expected = match piece_expected(shared, id, index).await {
+        Span::Ready(expected) => expected,
+        Span::Cancelled => return Ok(Transfer::Cancelled),
+        Span::Invalid => return Err(DlError::Net("分块范围无效".to_string())),
+    };
+    pending_reaches(&mut pending, received, expected);
+    received = flush_pending(shared, id, index, file, info.start, received, &mut pending).await?;
 
     if let Some(expected) = expected {
+        if received > expected {
+            return Err(DlError::Net("已接收字节超出文件长度".to_string()));
+        }
         if received != expected {
             return Err(DlError::Net(format!("数据不完整：{received}/{expected}")));
         }
     }
     Ok(Transfer::Done)
+}
+
+enum Span {
+    Ready(Option<u64>),
+    Cancelled,
+    Invalid,
+}
+
+async fn piece_expected(shared: &Shared, id: &str, index: usize) -> Span {
+    let state = shared.lock().await;
+    let Some(task) = state.tasks.iter().find(|task| task.id == id) else {
+        return Span::Cancelled;
+    };
+    if task.status != TaskStatus::Running {
+        return Span::Cancelled;
+    }
+    let Some(piece) = task.pieces.get(index) else {
+        return Span::Cancelled;
+    };
+    match piece.end {
+        Some(end) if end < piece.start => Span::Invalid,
+        Some(end) => Span::Ready(Some(end - piece.start)),
+        None => Span::Ready(None),
+    }
+}
+
+fn pending_reaches(pending: &mut Vec<u8>, received: u64, expected: Option<u64>) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    if received >= expected {
+        pending.clear();
+        return true;
+    }
+    let room = (expected - received) as usize;
+    if pending.len() > room {
+        pending.truncate(room);
+    }
+    received + pending.len() as u64 >= expected
+}
+
+const WRITE_CHUNK: usize = 1024 * 1024;
+const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn flush_pending(
+    shared: &Shared,
+    id: &str,
+    index: usize,
+    file: &Arc<Mutex<tokio::fs::File>>,
+    piece_start: u64,
+    received: u64,
+    pending: &mut Vec<u8>,
+) -> Result<u64, DlError> {
+    if pending.is_empty() {
+        return Ok(received);
+    }
+    let pos = piece_start + received;
+    {
+        let mut guard = file.lock().await;
+        guard
+            .seek(SeekFrom::Start(pos))
+            .await
+            .map_err(|err| DlError::Disk(err.to_string()))?;
+        guard
+            .write_all(pending)
+            .await
+            .map_err(|err| DlError::Disk(err.to_string()))?;
+    }
+    let received = received + pending.len() as u64;
+    pending.clear();
+    set_received(shared, id, index, received).await;
+    Ok(received)
 }
 
 async fn load_piece(shared: &Shared, id: &str, index: usize) -> Option<PieceView> {
