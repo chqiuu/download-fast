@@ -91,6 +91,7 @@ async fn ranged_eight_mib_matches_hash() {
         Sha256::digest(&saved).as_slice(),
         Sha256::digest(&body).as_slice()
     );
+    assert_eq!(task.pieces.len(), 2);
     engine.shutdown().await;
     let _ = fs::remove_dir_all(dir);
 }

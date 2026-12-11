@@ -50,6 +50,7 @@ pub struct TaskSnapshot {
     pub total_bytes: Option<u64>,
     pub bytes_received: u64,
     pub speed_bps: u64,
+    pub pieces: Vec<Piece>,
 }
 
 pub const MIN_PIECE: u64 = 4 * 1024 * 1024;

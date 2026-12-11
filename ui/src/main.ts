@@ -1,20 +1,16 @@
-export function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
+export { formatBytes, formatSpeed, progressText } from "./progress.ts";
 
-export function formatSpeed(bps: number): string {
-  return `${formatBytes(bps)}/s`;
-}
-
-export function progressText(received: number, total: number | null): string {
-  if (total == null) return formatBytes(received);
-  const pct = total === 0 ? 0 : Math.floor((received / total) * 100);
-  return `${pct}% · ${formatBytes(received)} / ${formatBytes(total)}`;
-}
-
-type TaskStatus = "queued" | "running" | "paused" | "completed" | "failed";
+import {
+  barWidth,
+  formatSpeed,
+  orderedPieces,
+  pieceFillPercent,
+  pieceTitle,
+  progressText,
+  showPieceMap,
+  type PieceView,
+  type TaskStatus,
+} from "./progress.ts";
 
 interface TaskSnapshot {
   id: string;
@@ -25,6 +21,7 @@ interface TaskSnapshot {
   total_bytes: number | null;
   bytes_received: number;
   speed_bps: number;
+  pieces: PieceView[];
 }
 
 const STATUS_TEXT: Record<TaskStatus, string> = {
@@ -104,17 +101,83 @@ function syncError(item: HTMLElement, error: string | null): void {
   item.append(node);
 }
 
-function updateRow(item: HTMLLIElement, task: TaskSnapshot): void {
+export function updateRow(item: HTMLLIElement, task: TaskSnapshot): void {
   const filename = item.querySelector<HTMLElement>(":scope > .filename");
   const meta = item.querySelector<HTMLElement>(":scope > .meta");
   const actions = item.querySelector<HTMLElement>(":scope > .actions");
   if (filename) filename.textContent = task.filename;
   if (meta) meta.textContent = statusLine(task);
   if (actions) syncToggle(actions, task.status);
+  syncBar(item, task);
+  syncPieces(item, task);
   syncError(item, task.error);
 }
 
-function createRow(task: TaskSnapshot): HTMLLIElement {
+function syncBar(item: HTMLElement, task: TaskSnapshot): void {
+  let bar = item.querySelector<HTMLElement>(":scope > .progress-bar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.className = "progress-bar";
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-label", "下载进度");
+    const fill = document.createElement("span");
+    fill.className = "progress-fill";
+    bar.append(fill);
+    const meta = item.querySelector(":scope > .meta");
+    if (meta) meta.after(bar);
+    else item.append(bar);
+  }
+  const fill = bar.querySelector<HTMLElement>(":scope > .progress-fill");
+  const width = barWidth(task);
+  bar.classList.toggle("indeterminate", width == null);
+  if (width == null) {
+    bar.removeAttribute("aria-valuenow");
+    bar.removeAttribute("aria-valuemin");
+    bar.removeAttribute("aria-valuemax");
+    if (fill) fill.style.width = "";
+  } else {
+    const pct = width.slice(0, -1);
+    bar.setAttribute("aria-valuemin", "0");
+    bar.setAttribute("aria-valuemax", "100");
+    bar.setAttribute("aria-valuenow", pct);
+    if (fill) fill.style.width = width;
+  }
+}
+
+function syncPieces(item: HTMLElement, task: TaskSnapshot): void {
+  const existing = item.querySelector<HTMLElement>(":scope > .piece-map");
+  if (!showPieceMap(task)) {
+    existing?.remove();
+    return;
+  }
+  let map = existing;
+  if (!map) {
+    map = document.createElement("div");
+    map.className = "piece-map";
+    map.setAttribute("role", "img");
+    map.setAttribute("aria-label", "分段进度");
+    const error = item.querySelector(":scope > .task-error");
+    if (error) item.insertBefore(map, error);
+    else item.append(map);
+  }
+  const pieces = orderedPieces(task.pieces);
+  while (map.children.length > pieces.length) map.lastElementChild?.remove();
+  for (let index = 0; index < pieces.length; index += 1) {
+    const piece = pieces[index];
+    let cell = map.children[index] as HTMLElement | undefined;
+    if (!cell) {
+      cell = document.createElement("span");
+      cell.className = "piece";
+      cell.append(document.createElement("span"));
+      map.append(cell);
+    }
+    const fill = cell.firstElementChild;
+    if (fill instanceof HTMLElement) fill.style.height = `${pieceFillPercent(piece)}%`;
+    cell.title = pieceTitle(index, piece);
+  }
+}
+
+export function createRow(task: TaskSnapshot): HTMLLIElement {
   const item = document.createElement("li");
   item.dataset.id = task.id;
 

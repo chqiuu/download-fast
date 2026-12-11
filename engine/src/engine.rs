@@ -508,6 +508,7 @@ fn snapshot_of(task: &Task, speed_bps: u64) -> TaskSnapshot {
         total_bytes: task.total_bytes,
         bytes_received: task.bytes_received(),
         speed_bps,
+        pieces: task.pieces.clone(),
     }
 }
 

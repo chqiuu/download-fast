@@ -88,9 +88,74 @@ button:hover {
   color: #57534e;
 }
 
+.progress-bar {
+  grid-column: 1;
+  height: 4px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: #e7e5e4;
+  overflow: hidden;
+}
+
+.progress-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: #1d4ed8;
+}
+
+.progress-bar.indeterminate .progress-fill {
+  width: 35%;
+  animation: progress-slide 1.1s ease-in-out infinite;
+}
+
+@keyframes progress-slide {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(320%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-bar.indeterminate .progress-fill {
+    animation: none;
+    transform: none;
+    width: 100%;
+    opacity: 0.45;
+  }
+}
+
+.piece-map {
+  grid-column: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-top: 8px;
+}
+
+.piece {
+  position: relative;
+  width: 12px;
+  height: 12px;
+  border-radius: 1px;
+  background: #e7e5e4;
+  overflow: hidden;
+}
+
+.piece > span {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 0;
+  background: #1d4ed8;
+}
+
 .actions {
   grid-column: 2;
-  grid-row: 1 / span 3;
+  grid-row: 1 / -1;
   display: flex;
   align-items: center;
   gap: 8px;
