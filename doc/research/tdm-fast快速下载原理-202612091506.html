@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0f3d38">
+  <title>TDM Fast 快速下载原理 — 调研 · 分段下载</title>
+  <style>
+    :root {
+      --bg: #f3f0e8;
+      --paper: #fffdf8;
+      --ink: #1c1915;
+      --muted: #5c564c;
+      --line: #e4ddd0;
+      --teal: #0f6e66;
+      --teal-deep: #0c3f3a;
+      --teal-soft: #e7f3f1;
+      --amber: #8a5a12;
+      --amber-soft: #f8efd8;
+      --shadow: 0 18px 50px rgba(28, 25, 21, 0.06);
+      --radius: 16px;
+      --max: 760px;
+      --pad: clamp(16px, 4vw, 40px);
+      --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Songti SC", "Noto Serif SC", serif;
+      --sans: "Avenir Next", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      --mono: "SF Mono", "JetBrains Mono", "Source Code Pro", ui-monospace, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(900px 420px at 100% -10%, rgba(15, 110, 102, 0.08), transparent 60%),
+        var(--bg);
+      color: var(--ink);
+      font-family: var(--serif);
+      font-size: clamp(17px, 2.4vw, 19px);
+      line-height: 1.75;
+    }
+
+    a { color: var(--teal); }
+    a:hover { color: var(--teal-deep); }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: rgba(243, 240, 232, 0.92);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--line);
+    }
+    .topbar-in {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 10px var(--pad);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      font-family: var(--sans);
+      font-size: 13px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--teal-deep);
+      text-decoration: none;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+    }
+    .topbar nav {
+      display: flex;
+      gap: 4px;
+      overflow-x: auto;
+    }
+    .topbar nav a {
+      font-family: var(--sans);
+      font-size: 13px;
+      text-decoration: none;
+      color: var(--muted);
+      min-height: 44px;
+      padding: 0 10px;
+      display: inline-flex;
+      align-items: center;
+      white-space: nowrap;
+      border-radius: 999px;
+    }
+    .topbar nav a:hover { background: var(--teal-soft); color: var(--teal-deep); }
+
+    main.container {
+      max-width: var(--max);
+      margin: 0 auto;
+      padding: 28px var(--pad) 72px;
+    }
+
+    .kicker {
+      font-family: var(--sans);
+      font-size: 12px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--teal);
+      margin: 0 0 12px;
+    }
+    h1 {
+      font-family: var(--serif);
+      font-weight: 600;
+      font-size: clamp(34px, 7vw, 56px);
+      line-height: 1.12;
+      letter-spacing: -0.02em;
+      margin: 0 0 16px;
+    }
+    .lede {
+      font-size: clamp(18px, 2.6vw, 22px);
+      color: var(--muted);
+      margin: 0 0 22px;
+    }
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 28px;
+    }
+    .chip {
+      font-family: var(--sans);
+      font-size: 13px;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 8px 12px;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .pull {
+      background: var(--teal-deep);
+      color: #f6f3ec;
+      border-radius: var(--radius);
+      padding: 22px 22px 20px;
+      margin: 8px 0 36px;
+      box-shadow: var(--shadow);
+    }
+    .pull p { margin: 0; font-size: clamp(18px, 2.8vw, 22px); line-height: 1.55; }
+    .pull strong { color: #fff; font-weight: 600; }
+
+    section[id] { scroll-margin-top: 72px; }
+    h2 {
+      font-family: var(--sans);
+      font-weight: 650;
+      font-size: clamp(22px, 3.4vw, 28px);
+      line-height: 1.3;
+      margin: 48px 0 14px;
+      letter-spacing: -0.01em;
+    }
+    h2 .num {
+      display: block;
+      font-family: var(--serif);
+      font-size: 13px;
+      letter-spacing: 0.14em;
+      color: var(--teal);
+      font-weight: 500;
+      margin-bottom: 6px;
+    }
+    h3 {
+      font-family: var(--sans);
+      font-size: 18px;
+      margin: 26px 0 8px;
+    }
+    p { margin: 0 0 14px; }
+    ul, ol { margin: 0 0 16px; padding-left: 1.2em; }
+    li { margin: 0 0 8px; }
+    strong { font-weight: 650; }
+
+    .flow {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+      margin: 18px 0 22px;
+    }
+    .node {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 14px 16px;
+      box-shadow: 0 1px 0 rgba(28, 25, 21, 0.03);
+    }
+    .node .tag {
+      font-family: var(--sans);
+      font-size: 11px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--teal);
+    }
+    .node h3 { margin: 4px 0 4px; font-size: 16px; }
+    .node p { margin: 0; color: var(--muted); font-size: 15px; font-family: var(--sans); }
+    .arrow {
+      text-align: center;
+      color: var(--teal);
+      font-family: var(--sans);
+      font-size: 12px;
+      letter-spacing: 0.08em;
+    }
+
+    .steps { counter-reset: step; margin: 8px 0 18px; padding: 0; list-style: none; }
+    .steps li {
+      position: relative;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 16px 16px 14px 64px;
+      margin: 0 0 10px;
+      min-height: 72px;
+    }
+    .steps li::before {
+      counter-increment: step;
+      content: counter(step);
+      position: absolute;
+      left: 14px;
+      top: 16px;
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      background: var(--teal-soft);
+      color: var(--teal-deep);
+      font-family: var(--sans);
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+    }
+    .steps h3 { margin: 0 0 6px; }
+    .steps p { margin: 0; color: var(--muted); font-family: var(--sans); font-size: 15px; }
+
+    pre {
+      background: #17211f;
+      color: #e7f3f1;
+      border-radius: 12px;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.6;
+      margin: 0 0 16px;
+    }
+    code { font-family: var(--mono); font-size: 0.88em; }
+    p code, li code {
+      background: var(--teal-soft);
+      color: var(--teal-deep);
+      padding: 0.1em 0.35em;
+      border-radius: 5px;
+    }
+
+    .table-wrap { overflow-x: auto; margin: 0 0 18px; -webkit-overflow-scrolling: touch; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--paper);
+      border-radius: 12px;
+      overflow: hidden;
+      font-family: var(--sans);
+      font-size: 14.5px;
+      min-width: 520px;
+    }
+    th, td {
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+    th {
+      background: var(--teal-deep);
+      color: #f6f3ec;
+      font-weight: 600;
+    }
+    tr:last-child td { border-bottom: 0; }
+
+    .callout {
+      border-left: 4px solid var(--amber);
+      background: var(--amber-soft);
+      border-radius: 0 12px 12px 0;
+      padding: 14px 16px;
+      margin: 0 0 18px;
+      font-family: var(--sans);
+      font-size: 15px;
+    }
+    .callout strong { color: var(--amber); }
+
+    .sources { font-family: var(--sans); font-size: 15px; }
+    .sources a { word-break: break-all; }
+
+    footer.meta {
+      margin-top: 48px;
+      padding-top: 18px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: 13px;
+    }
+
+    @media (min-width: 768px) {
+      main.container { padding-top: 48px; }
+      .flow { gap: 0; }
+      .arrow { padding: 4px 0; }
+      h2 { margin-top: 64px; }
+      .steps li { padding-right: 22px; }
+    }
+
+    @media print {
+      .topbar { display: none; }
+      body { background: #fff; color: #000; }
+      .pull, .node, .steps li, pre, table { box-shadow: none; }
+      a { color: #000; text-decoration: none; }
+      main.container { max-width: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-in">
+      <a class="brand" href="#top">调研</a>
+      <nav aria-label="章节">
+        <a href="#range">分段</a>
+        <a href="#browser">浏览器</a>
+        <a href="#video">视频</a>
+        <a href="#hf">模型</a>
+        <a href="#limits">边界</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container" id="top">
+    <p class="kicker">调研 · 下载加速</p>
+    <h1>TDM Fast 快速下载是怎么实现的</h1>
+    <p class="lede">官网只公开了产品说明，没有下载引擎源码。速度来自 HTTP 范围请求的多连接分段，视频交给 yt-dlp 与 ffmpeg，Hugging Face 大文件则按 CDN 已签名的字节区间并发拉取后再重组。</p>
+    <div class="meta-row">
+      <span class="chip">生成于 2026-12-09 15:06</span>
+      <span class="chip">对照版本 TDM Fast 5.0.3</span>
+      <span class="chip">Windows 10/11 64 位</span>
+    </div>
+
+    <aside class="pull">
+      <p>它没有把一条连接加宽。服务器允许时，它同时开多条连接，各自取文件的不同字节区间，再按偏移拼回原文件。</p>
+    </aside>
+
+    <section id="sources-note">
+      <h2><span class="num">00</span>材料从哪来</h2>
+      <p>当前安装包是 <code>TDM_Fast_5.0.3_x64</code>，分安装版和便携版。下面的机制来自官网「高速下载原理」、Edge 扩展「TDM Fast 资源嗅探」的公开权限，以及这些功能所依赖的公开协议：HTTP Range、yt-dlp、ffmpeg、Hugging Face Xet。</p>
+    </section>
+
+    <section id="arch">
+      <h2><span class="num">01</span>整体路径</h2>
+      <p>浏览器扩展只负责发现资源。真正拉文件的是本机桌面程序，监听 <code>127.0.0.1:37651</code>。</p>
+      <div class="flow" aria-label="下载路径">
+        <div class="node">
+          <div class="tag">入口</div>
+          <h3>浏览器扩展</h3>
+          <p>悬停按钮或右键，把 URL 与登录所需 Cookie 发到本机端口。</p>
+        </div>
+        <div class="arrow" aria-hidden="true">↓ 127.0.0.1:37651</div>
+        <div class="node">
+          <div class="tag">调度</div>
+          <h3>桌面下载器</h3>
+          <p>按资源类型分流：普通文件、视频页面、Hugging Face 模型。</p>
+        </div>
+        <div class="arrow" aria-hidden="true">↓</div>
+        <div class="node">
+          <div class="tag">普通文件</div>
+          <h3>探测 → 最多 64 段 → 并行 Range → 按偏移合并</h3>
+          <p>服务器返回 206 时才切段。慢段由空闲连接再切开补上。</p>
+        </div>
+        <div class="node">
+          <div class="tag">视频</div>
+          <h3>yt-dlp 解析，ffmpeg 封装</h3>
+          <p>直链走分段下载。m3u8 / mpd 按分片并发，音视频轨合成 MP4。</p>
+        </div>
+        <div class="node">
+          <div class="tag">大模型</div>
+          <h3>按签名区间拉取 xorb</h3>
+          <p>区间必须和 CDN 签名一致，并行下载后按重组项顺序拼回文件。</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="range">
+      <h2><span class="num">02</span>普通文件：HTTP Range 多连接</h2>
+      <p>浏览器对一个 URL 通常只开一条连接，从第 0 字节读到结尾。单条 TCP 的拥塞窗口随往返时间慢慢涨，高延迟或轻微丢包时经常填不满本地带宽。不少 CDN 还按每条连接限速，同一个 IP 的总额度仍有余量。</p>
+      <p>TDM Fast 和 IDM、aria2、Free Download Manager 是同一类做法，官网把它写成三步。</p>
+      <ol class="steps">
+        <li>
+          <h3>探测与切段</h3>
+          <p>先发 HEAD，或带 <code>Range: bytes=0-0</code> 的 GET，读取 <code>Content-Length</code> 与 <code>Accept-Ranges: bytes</code>。服务器认范围请求时返回 <code>206 Partial Content</code> 和 <code>Content-Range</code>。确认之后把文件切成最多 64 段，每段一个字节区间。</p>
+        </li>
+        <li>
+          <h3>并行拉取</h3>
+          <p>每段一条独立连接同时下。官网写明「慢的段自动补线程」：某段卡住时，空闲连接把剩余区间再切开。已经下完的段释放连接。空闲线程接手未完成区间，这是抢占式补段。</p>
+        </li>
+        <li>
+          <h3>合并与续传</h3>
+          <p>每段按起始偏移写入同一个临时文件，或先写成片段再拼接。断点续传记下每段已收到的字节，恢复时从该偏移继续请求。服务器若返回 200 并带上整文件，就只能单连接重下。</p>
+        </li>
+      </ol>
+      <pre><code>HEAD /model.gguf HTTP/1.1
+Accept-Ranges: bytes
+Content-Length: 10737418240
+
+GET /model.gguf HTTP/1.1
+Range: bytes=0-10485759
+
+HTTP/1.1 206 Partial Content
+Content-Range: bytes 0-10485759/10737418240</code></pre>
+      <p>64 是并行上限。实际速度的上限是本地带宽、服务器给这个 IP 的总额度、对方允许的并发连接数，三者里最小的那个。小文件切太碎时，建连开销会盖过收益。对方按 IP 限速，或不认 Range（动态生成的响应、部分网盘直链）时，多线程的速度和单连接一样。</p>
+    </section>
+
+    <section id="browser">
+      <h2><span class="num">03</span>浏览器怎么把任务交进来</h2>
+      <p>Edge 扩展公开清单约 4.7.3。权限包括 <code>webRequest</code>、<code>downloads</code>、<code>tabs</code>、<code>webNavigation</code>、<code>cookies</code>、<code>contextMenus</code>。内容脚本匹配全部网址，并声明主机权限 <code>http://127.0.0.1:37651/*</code>。</p>
+      <p>扩展在页面里发现视频、音频、压缩包，用悬停按钮或右键把地址发给桌面程序。登录站点需要的 Cookie 一并带上。多线程下载发生在桌面端，扩展本身不拉文件。X（Twitter）这类单页应用要靠内容脚本对准当前这条推文，时间线上其他视频留在页面里。</p>
+    </section>
+
+    <section id="video">
+      <h2><span class="num">04</span>视频：yt-dlp 解析，ffmpeg 封装</h2>
+      <p>安装包只有几 MB。官网写明视频解析内核在首次使用时才下载。功能描述指向内置 yt-dlp（覆盖面就是它宣传的 1800+ 站点）和 ffmpeg。</p>
+      <ul>
+        <li>页面 URL 交给 yt-dlp，选出最高清晰度的直链。YouTube 的 1080p 与 4K 经常把视频轨和音频轨分开，两条都下完后由 ffmpeg 合成一个 MP4，也可以只留音频。</li>
+        <li>HLS（m3u8）和 DASH（mpd）本身就是分片列表。下载器并发拉各个分片，再按序号拼接。AES-128 的 HLS 密钥写在播放列表里，分片解密后同样交给 ffmpeg 输出 MP4。这类加速来自分片并发，整文件 Range 用不上。</li>
+      </ul>
+      <p>站点改接口之后，能否下载、能下到哪一档，跟着 yt-dlp 的更新走，也受登录、地区和 DRM（数字版权管理）限制。</p>
+    </section>
+
+    <section id="hf">
+      <h2><span class="num">05</span>Hugging Face：按已签名的区间拉</h2>
+      <p>官网说的「破解 CDN 分段签名限制」，对应的是 Hugging Face 现在的 Xet 下载协议，公开文档在 <a href="https://huggingface.co/docs/xet/download-protocol" target="_blank" rel="noopener">Download Protocol</a>。这和把一条普通 HTTPS 切成 64 段是两套流程。</p>
+      <p>大文件在存储侧被拆成内容寻址的 xorb。客户端先向 reconstruction 接口要重组描述。每一段都是带 <code>X-Xet-Signed-Range</code> 的短期签名 URL，另有 <code>Expires</code>、<code>Policy</code>、<code>Signature</code>、<code>Key-Pair-Id</code>。CDN 只授权签名里列出的那些字节范围。对文件 URL 自己切 <code>Range: bytes=0-10MB</code> 会授权失败；漏带正确的 Range 头同样失败。</p>
+      <p>能跑满的客户端做三件事：</p>
+      <ul>
+        <li>按签名里的区间发 Range。多段时一次请求可得到 <code>multipart/byteranges</code>。</li>
+        <li>不同 xorb 并行下载，重组项按顺序拼回 GGUF 或 safetensors。</li>
+        <li>签名过期得到 403 时重新要 reconstruction，再按下发的新 URL 继续。</li>
+      </ul>
+      <p>官方参考实现 <code>xet-core</code> 与 <code>huggingface.js</code> 的 <code>XetBlob</code> 就是自适应并发加上 403 刷新。TDM 的「专治大模型」应是走这套签名分段。签名不能改写，也不能缓存复用。</p>
+    </section>
+
+    <section id="limits">
+      <h2><span class="num">06</span>什么时候它不会更快</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>条件</th>
+              <th>结果</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>服务器不返回 206，或 <code>Accept-Ranges: none</code></td>
+              <td>退回单连接，续传也不可用</td>
+            </tr>
+            <tr>
+              <td>限速按 IP，而不是按连接</td>
+              <td>加线程占满的是同一份额度</td>
+            </tr>
+            <tr>
+              <td>文件很小，握手时间超过传输时间</td>
+              <td>切 64 段会更慢</td>
+            </tr>
+            <tr>
+              <td>磁盘写入成为瓶颈</td>
+              <td>大量并发写同一个大文件时速度上不去</td>
+            </tr>
+            <tr>
+              <td>视频站要求登录、地区或 DRM</td>
+              <td>解析阶段就过不去，分段下载还没开始</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout">
+        <strong>复现时的分界。</strong>
+        普通文件用 Range 多连接就能复现主路径。视频接 yt-dlp 与 ffmpeg。Hugging Face 必须按 Xet 签名区间拉，套用普通切段会在 CDN 上授权失败。
+      </div>
+    </section>
+
+    <section id="refs">
+      <h2><span class="num">07</span>依据</h2>
+      <ul class="sources">
+        <li><a href="https://www.tdmfast.com/#how" target="_blank" rel="noopener">TDM Fast 官网 · 高速下载原理</a></li>
+        <li>安装包文件名 <code>TDM_Fast_5.0.3_x64-setup.exe</code> / <code>portable.exe</code>，托管于 get.tdmfast.com</li>
+        <li>Edge 扩展「TDM Fast 资源嗅探」公开权限与 <code>http://127.0.0.1:37651/*</code></li>
+        <li><a href="https://developer.mozilla.org/zh-CN/docs/Web/HTTP/Guides/Range_requests" target="_blank" rel="noopener">MDN · HTTP 范围请求</a></li>
+        <li><a href="https://huggingface.co/docs/xet/download-protocol" target="_blank" rel="noopener">Hugging Face · Xet Download Protocol</a></li>
+      </ul>
+    </section>
+
+    <footer class="meta">
+      <p>生成时间 2026-12-09 15:06 · 文档版本 1 · 类型：调研</p>
+      <p>关联：本仓库当时为空，本文只记录公开机制，不含引擎源码。</p>
+    </footer>
+  </main>
+</body>
+</html>

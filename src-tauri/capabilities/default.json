@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主窗口可以列出任务并控制下载",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "allow-add-task",
+    "allow-pause-task",
+    "allow-resume-task",
+    "allow-remove-task",
+    "allow-list-tasks"
+  ]
+}
