@@ -1,28 +1,47 @@
 # download-fast
 
-一个高性能并行下载工具。粘贴 HTTP/HTTPS 直链即可下载，在支持分段的服务器上用多条连接并行下载大文件。支持暂停、继续、删除；关掉再打开会自动续传上次未完成的任务，手动暂停的任务保持暂停。
+一个高性能并行下载工具，提供**桌面 GUI** 和**命令行 CLI（dfast）**两种用法。
 
-同时提供 **桌面 GUI** 和 **命令行 CLI（dfast）** 两种用法。
+粘贴 HTTP/HTTPS 直链即可开始下载。在支持 `Range` 分段的服务器上，引擎会把文件切成多个分片，用多条连接并行下载；不支持分段的服务器自动退化为单连接下载。
 
 ---
 
-## ✨ 特性
+## ✨ 核心能力
 
-- **多连接并行分片** — 最多 32 条连接、256 个分片，边下边切分空闲连接
-- **断点续传** — 状态保存在下载目录的 `.dfast-state.json`，重启后自动恢复
-- **大文件友好** — 单文件实测 20+ MB/s（配合国内镜像）
-- **HTTP/2 + rustls** — 无 OpenSSL 依赖，跨平台
-- **GUI + CLI** — 桌面窗口操作，或终端脚本调用
+### 智能分片
+- 下载前先 `HEAD` 探测：文件大小、是否支持分段、服务器返回的文件名
+- 支持分段时按 4 MiB 起切分片，最多 256 个分片
+- 连接数上限 32，**在途分段剩余超过 8 MiB 时才切分**，避免碎片化
+- 服务器不支持分段 → 自动退回单连接，不会白跑一趟
+
+### 断点续传
+- 任务状态实时写入下载目录的 `.dfast-state.json`
+- 意外退出/关机后重开，**正在下载的任务自动继续**
+- **手动暂停的任务保持暂停**，不会被自动拉起
+
+### 并发调度
+- 同时最多 2 个任务在跑，其余排队
+- 任务完成后空出的名额自动交给下一个排队任务
+- 删除正在跑的任务，同样会让出名额
+
+### 可靠性
+- 速度按最近一秒的增量计算，不会因为卡顿显示假速度
+- 分段响应异常时拒绝该任务，避免写出损坏文件
+- 迟到的暂停/继续回复不会覆盖已经到达的终态
+- 任务记录损坏时保留备份，不会静默丢任务
+- 只接受 HTTP / HTTPS 链接，其他协议直接拒绝
+- 文件名自动清理非法字符，重名自动避让
 
 ---
 
 ## 🖥 桌面 GUI
 
-从 [Releases](https://github.com/chqiuu/download-fast/releases) 下载 `download-fast.app`，打开后粘贴链接即可。
+从 [Releases](https://github.com/chqiuu/download-fast/releases) 下载 `download-fast.app`。
 
-- 任务列表显示进度、速度和剩余时间
-- 支持暂停 / 继续 / 删除
-- 默认下载目录：系统「下载」文件夹
+- 粘贴链接 → 进入任务列表
+- 进度条 + 分片地图，可以看到每块分片的状态
+- 暂停 / 继续 / 删除
+- 默认下载到系统「下载」文件夹
 
 ### 从源码构建
 
@@ -34,6 +53,8 @@ cargo tauri build
 ---
 
 ## ⌨️ 命令行 CLI（dfast）
+
+同一个引擎的命令行入口，适合脚本、批处理、远程环境。
 
 ### 构建与安装
 
@@ -47,32 +68,44 @@ cp target/release/dfast /usr/local/bin/dfast   # 或 /opt/homebrew/bin
 ```bash
 dfast <URL> [URL...]              # 下载到 ~/Downloads
 dfast --dir /path/to/dir <URL>    # 指定下载目录
-dfast --list                      # 查看任务记录
+dfast --list                      # 查看状态文件内容
 dfast --help                      # 帮助
 ```
+
+支持一次传多个 URL，按顺序加入队列并行调度。
 
 ### 示例
 
 ```bash
-# 下载单个文件
+# 单个文件
 dfast "https://example.com/big-file.zip"
 
-# 批量下载到指定目录
-dfast --dir ~/Data/models \
-  "https://hf-mirror.com/xxx/model-Q4_K_M.gguf" \
-  "https://hf-mirror.com/xxx/mmproj-f16.gguf"
+# 多个文件 + 指定目录
+dfast --dir ~/Downloads \
+  "https://example.com/a.iso" \
+  "https://example.com/b.iso"
+
+# 放到脚本里判断结果
+if dfast "https://example.com/file.bin"; then
+  echo "下载成功"
+else
+  echo "失败，退出码 $?"
+fi
 ```
 
-### 输出示例
+### 输出
 
 ```
-下载目录: /Users/dou/Data/models
-已添加: model-Q4_K_M.gguf -> https://hf-mirror.com/...
-[3s] model-Q4_K_M.gguf 12% (18.5 MB/s)
-[6s] model-Q4_K_M.gguf 25% (21.2 MB/s)
-✅ 完成: /Users/dou/Data/models/model-Q4_K_M.gguf (5.0 GB)
+下载目录: /Users/dou/Downloads
+已添加: big-file.zip -> https://example.com/big-file.zip
+[1s] big-file.zip 3% (29.4 MB/s)
+[3s] big-file.zip 13% (18.5 MB/s)
+[6s] big-file.zip 25% (21.2 MB/s)
+✅ 完成: /Users/dou/Downloads/big-file.zip (5.0 GB)
 耗时 312.4s
 ```
+
+进度输出到 stderr，最终结果输出到 stdout，方便脚本分流处理。
 
 ### 退出码
 
@@ -84,16 +117,12 @@ dfast --dir ~/Data/models \
 
 ---
 
-## 🌏 国内用户建议
+## 📌 使用建议
 
-Hugging Face 等国外站直连较慢，推荐使用国内镜像 `hf-mirror.com`：
-
-```bash
-dfast --dir ~/Data/models \
-  "https://hf-mirror.com/<org>/<repo>/resolve/main/<file>.gguf"
-```
-
-下载工具本身不内置代理，走镜像或系统级代理均可。
+- **前提是服务器支持分段**（`Accept-Ranges: bytes`）。多数对象存储、CDN、镜像站都支持；部分动态接口不支持，会退化单连接。
+- 走**就近的镜像或 CDN** 通常更快，工具本身不绑定任何特定站点。
+- 大文件建议直接用 CLI 在后台跑，比 GUI 更适合长时间任务。
+- 不想被同时下载的任务占满带宽，可以让排在后面的任务排队（引擎默认最多 2 个并发）。
 
 ---
 
@@ -101,15 +130,18 @@ dfast --dir ~/Data/models \
 
 ```
 download-fast/
-├── engine/          # 下载引擎（Rust 库）
+├── engine/              # 下载引擎（Rust 库，可独立复用）
 │   └── src/
-│       ├── engine.rs   # 任务调度、分片、任务状态
-│       ├── probe.rs    # HEAD 探测、分段支持检测
-│       ├── store.rs    # 任务持久化（续传）
+│       ├── engine.rs    # 任务调度、分片分配、并发控制
+│       ├── probe.rs     # HEAD 探测、分段支持判定
+│       ├── store.rs     # 任务持久化与续传恢复
+│       ├── model.rs     # 任务/分片数据结构
+│       ├── filename.rs  # 文件名清理与重名避让
+│       ├── urlcheck.rs  # URL 协议校验
 │       └── bin/
-│           └── dfast.rs  # CLI 入口
-├── src-tauri/       # Tauri 桌面应用
-└── ui/              # 前端界面
+│           └── dfast.rs # CLI 入口
+├── src-tauri/           # Tauri 桌面应用（窗口、IPC）
+└── ui/                  # 前端界面（TypeScript + Vite）
 ```
 
 ---
