@@ -65,6 +65,17 @@ npm install --prefix ui && npx --prefix ui tauri build
 # 产物: target/release/bundle/（Windows: msi 与 nsis；macOS: macos/download-fast.app）
 ```
 
+### 图标
+
+`ui/app-icon.png` 是 1024×1024 的图标母版。改图标时把新图存成 `doc/icon-original.png`，再执行：
+
+```bash
+python tools/make-icon.py                    # 去白边、居中、切圆角，输出 ui/app-icon.png
+npx --prefix ui tauri icon ui/app-icon.png   # 生成 icons/ 下各平台尺寸与 ico/icns
+```
+
+`tools/make-icon.py` 依赖 `pillow` 和 `numpy`。
+
 ---
 
 ## ⌨️ 命令行 CLI（dfast）
