@@ -36,6 +36,10 @@ impl TestServer {
                             .or_else(|| line.strip_prefix("range:"))?;
                         Some(rest.trim().to_string())
                     });
+                    let has_if_range = text.lines().any(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower.starts_with("if-range:")
+                    });
                     if mode == "drop-partial" && !is_head && range.is_none() {
                         let attempt = plain_gets.fetch_add(1, Ordering::SeqCst);
                         if attempt == 0 {
@@ -54,6 +58,12 @@ impl TestServer {
                         "expired" => b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 32\r\nConnection: close\r\n\r\nAuth failed: credentials expired".to_vec(),
                         "head405" if is_head => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                         "head405" => ranged(&body, range.as_deref()),
+                        // HEAD 与 GET 的 ETag 不同，而且不接受任何 If-Range：
+                        // 模拟带缓存代理的 nginx（X-Accel），它的 HEAD 与 GET 会走不同的 ETag。
+                        "split-etag" if is_head => head_meta_etag(body.len(), "\"head-etag\""),
+                        "split-etag" => {
+                            ranged_with_if_range(&body, range.as_deref(), "\"get-etag\"", false, has_if_range)
+                        }
                         "nobody" | "drop-partial" | "slow-nobody" => full(&body, false),
                         _ => ranged(&body, range.as_deref()),
                     };
@@ -251,6 +261,14 @@ fn head_meta(len: usize) -> Vec<u8> {
 }
 
 #[allow(dead_code)]
+fn head_meta_etag(len: usize, etag: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nLast-Modified: Fri, 04 Nov 2022 17:19:49 GMT\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+#[allow(dead_code)]
 fn split_http(mut response: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
     match response.windows(4).position(|window| window == b"\r\n\r\n") {
         Some(pos) => {
@@ -306,8 +324,34 @@ fn range_start(range: Option<&str>) -> Option<u64> {
 }
 
 fn ranged(body: &[u8], range: Option<&str>) -> Vec<u8> {
+    ranged_with_etag(body, range, "\"v1\"", true)
+}
+
+/// `if_range_ok` 为 false 时，只要请求带了 If-Range 就退回 200 全量响应，
+/// 用来模拟不接受校验器的服务器。
+fn ranged_with_etag(
+    body: &[u8],
+    range: Option<&str>,
+    etag: &str,
+    if_range_ok: bool,
+) -> Vec<u8> {
+    ranged_with_if_range(body, range, etag, if_range_ok, true)
+}
+
+/// `if_range_ok` 为 false 时，只要请求带了 If-Range 就退回 200 全量响应，
+/// 用来模拟不接受校验器的服务器。
+fn ranged_with_if_range(
+    body: &[u8],
+    range: Option<&str>,
+    etag: &str,
+    if_range_ok: bool,
+    has_if_range: bool,
+) -> Vec<u8> {
+    if !if_range_ok && range.is_some() && has_if_range {
+        return full_with_etag(body, true, etag);
+    }
     let Some(spec) = range.and_then(|h| h.strip_prefix("bytes=")) else {
-        return full(body, true);
+        return full_with_etag(body, true, etag);
     };
     let mut parts = spec.split('-');
     let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
@@ -323,11 +367,24 @@ fn ranged(body: &[u8], range: Option<&str>) -> Vec<u8> {
         &[]
     };
     let extra = format!(
-        "Content-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"demo.bin\"\r\nETag: \"v1\"\r\n",
+        "Content-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"demo.bin\"\r\nETag: {etag}\r\n",
         body.len()
     );
     let mut out = headers("HTTP/1.1 206 Partial Content", &extra, slice.len());
     out.extend_from_slice(slice);
+    out
+}
+
+#[allow(dead_code)]
+fn full_with_etag(body: &[u8], ranges: bool, etag: &str) -> Vec<u8> {
+    let mut extra = format!(
+        "Content-Disposition: attachment; filename=\"demo.bin\"\r\nETag: {etag}\r\n"
+    );
+    if ranges {
+        extra.push_str("Accept-Ranges: bytes\r\n");
+    }
+    let mut out = headers("HTTP/1.1 200 OK", &extra, body.len());
+    out.extend_from_slice(body);
     out
 }
 

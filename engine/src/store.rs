@@ -37,7 +37,7 @@ pub fn save_tasks(path: &Path, tasks: &[Task]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Piece, Task, TaskStatus};
+    use crate::model::{Piece, Task, TaskStatus, Validator};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,7 +58,7 @@ mod tests {
             status: TaskStatus::Running,
             error: None,
             total_bytes: Some(10),
-            etag: Some("\"abc\"".into()),
+            validator: Validator::Etag("\"abc\"".into()),
             created_at_ms: 1,
             pieces: vec![Piece {
                 start: 0,

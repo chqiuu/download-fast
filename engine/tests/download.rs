@@ -1,7 +1,7 @@
 mod common;
 
 use engine::engine::{Engine, EngineConfig};
-use engine::model::{Piece, Task, TaskStatus};
+use engine::model::{Piece, Task, TaskStatus, Validator};
 use engine::store::save_tasks;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -91,7 +91,36 @@ async fn ranged_eight_mib_matches_hash() {
         Sha256::digest(&saved).as_slice(),
         Sha256::digest(&body).as_slice()
     );
-    assert_eq!(task.pieces.len(), 2);
+    // 片数取决于运行时切分，这里只确认覆盖完整且没有重叠。
+    let mut cursor = 0u64;
+    for piece in &task.pieces {
+        assert_eq!(piece.start, cursor);
+        cursor = piece.end.expect("分段下载每片都应有终点");
+    }
+    assert_eq!(cursor, body.len() as u64);
+    engine.shutdown().await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// 回归测试：HEAD 与 GET 的 ETag 不同、且不接受 If-Range 的服务器。
+/// 这类服务器过去会被判成「未按分段响应」，任务直接失败。
+#[tokio::test]
+async fn split_etag_server_downloads_with_ranges() {
+    let body = (0..8 * 1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let server = common::TestServer::spawn(body.clone(), "split-etag").await;
+    let (engine, dir) = common::test_engine().await;
+    engine
+        .add_task(&format!("{}/model.bin", server.base))
+        .await
+        .unwrap();
+    let task = common::wait_status(&engine, "completed").await;
+    let saved = fs::read(dir.join("downloads").join(&task.filename)).unwrap();
+    assert_eq!(
+        Sha256::digest(&saved).as_slice(),
+        Sha256::digest(&body).as_slice()
+    );
     engine.shutdown().await;
     let _ = fs::remove_dir_all(dir);
 }
@@ -526,7 +555,7 @@ fn stale_running(id: &str, downloads: &std::path::Path, created_at_ms: u64) -> T
         status: TaskStatus::Running,
         error: None,
         total_bytes: Some(100),
-        etag: None,
+        validator: Validator::Disabled,
         created_at_ms,
         pieces: vec![Piece {
             start: 0,
@@ -584,7 +613,7 @@ async fn idle_worker_splits_a_large_remainder() {
             status: TaskStatus::Running,
             error: None,
             total_bytes: Some(total as u64),
-            etag: None,
+            validator: Validator::Disabled,
             created_at_ms: 1,
             pieces: vec![
                 Piece {

@@ -1,21 +1,21 @@
 use std::time::Duration;
 
 use reqwest::header::{
-    HeaderMap, HeaderName, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG,
-    RANGE,
+    HeaderMap, HeaderName, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE,
+    LAST_MODIFIED, RANGE,
 };
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
 
 use crate::filename::sanitize_filename;
-use crate::model::MAX_CONNECTIONS;
+use crate::model::{Validator, MAX_CONNECTIONS};
 
 #[derive(Debug)]
 pub struct Probe {
     pub final_url: String,
     pub total_bytes: Option<u64>,
     pub accept_ranges: bool,
-    pub etag: Option<String>,
+    pub validator: Validator,
     pub filename: String,
 }
 
@@ -45,66 +45,110 @@ fn build_client(idle_per_host: usize) -> Client {
 }
 
 pub async fn probe(client: &Client, url: &str) -> Result<Probe, String> {
-    let head = client.head(url).send().await;
-    let (mut response, mut from_head) = match head {
-        Ok(response) if rejected_head(response.status()) => (range_get(client, url).await?, false),
-        Ok(response) => (response, true),
-        Err(_) => (range_get(client, url).await?, false),
+    // HEAD 只用来补元数据。能否分段、续传用哪个校验器，一律以 GET 的 206 响应为准：
+    // 有些反向代理（带 X-Accel 的 nginx 之类）对 HEAD 与 GET 返回的 ETag 并不相同，
+    // 只信 HEAD 会得出错误结论。
+    let head = match client.head(url).send().await {
+        Ok(response) if response.status().is_success() => Some(response),
+        _ => None,
     };
+    let head_headers = head.as_ref().map(|response| response.headers().clone());
 
-    let mut status = response.status();
-    // 有些签名链接拒绝 HEAD，原因写在随后的 GET 正文里。只再请求 1 个字节，避免把大文件读进来。
-    if status.as_u16() >= 400 && from_head {
-        response = range_get(client, url).await?;
-        status = response.status();
-        from_head = false;
-    }
+    let ranged = client
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
+        .map_err(|err| format!("无法连接：{err}"))?;
+
+    let status = ranged.status();
     if status.as_u16() >= 400 {
-        let detail = short_error_text(response).await;
+        let detail = short_error_text(ranged).await;
         return Err(server_status(status, &detail));
     }
 
-    let headers = response.headers().clone();
-    let mut final_url = response.url().to_string();
-    let mut accept_ranges = accepts_ranges(status, &headers);
-    let mut total_bytes = total_bytes(status, &headers);
+    let headers = ranged.headers().clone();
+    let final_url = ranged.url().to_string();
+    let accept_ranges = status == StatusCode::PARTIAL_CONTENT;
+    let total_bytes = if accept_ranges {
+        // 206 的 Content-Length 只是切片长度，文件总长在 Content-Range 的 / 后面。
+        content_range_total(&headers)
+    } else {
+        header_u64(&headers, CONTENT_LENGTH)
+    };
+    // 不支持分段时这里是 200，正文可能是整个文件，直接断开连接，不要读进来。
+    drop(ranged);
+
     let etag = header_text(&headers, ETAG);
-    if !from_head {
-        discard_body(response).await?;
-    }
+    let head_etag = head_headers.as_ref().and_then(|map| header_text(map, ETAG));
+    let last_modified = header_text(&headers, LAST_MODIFIED);
+    let validator = if accept_ranges {
+        pick_validator(
+            client,
+            url,
+            etag.as_deref(),
+            head_etag.as_deref(),
+            last_modified.as_deref(),
+        )
+        .await
+    } else {
+        Validator::Disabled
+    };
 
-    if from_head && !header_has_bytes(&headers) {
-        let ranged = range_get(client, url).await?;
-        let ranged_status = ranged.status();
-        if ranged_status.as_u16() >= 400 {
-            let detail = short_error_text(ranged).await;
-            return Err(server_status(ranged_status, &detail));
-        }
-        let ranged_headers = ranged.headers().clone();
-        final_url = ranged.url().to_string();
-        if ranged_status == StatusCode::PARTIAL_CONTENT {
-            accept_ranges = true;
-            if let Some(total) = content_range_total(&ranged_headers) {
-                total_bytes = Some(total);
-            }
-        } else if ranged_status == StatusCode::OK {
-            accept_ranges = false;
-        }
-        discard_body(ranged).await?;
-    }
-
-    let filename = sanitize_filename(&raw_filename(&headers, &final_url));
+    let filename = sanitize_filename(&raw_filename(
+        &headers,
+        head_headers.as_ref(),
+        &final_url,
+    ));
     Ok(Probe {
         final_url,
         total_bytes,
         accept_ranges,
-        etag,
+        validator,
         filename,
     })
 }
 
-fn rejected_head(status: StatusCode) -> bool {
-    status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_IMPLEMENTED
+/// 挑一个真能拿到 206 的 `If-Range` 校验器。都不行就退化为不发 `If-Range`。
+async fn pick_validator(
+    client: &Client,
+    url: &str,
+    etag: Option<&str>,
+    head_etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Validator {
+    if let Some(etag) = etag {
+        // HEAD 与 GET 的 ETag 不同，说明这个服务器按请求方法改写 ETag，
+        // 拿它发 If-Range 一定退回 200，跳过，省一次请求。
+        let stable = head_etag.is_none_or(|head| head == etag);
+        if stable && if_range_yields_partial(client, url, etag).await {
+            return Validator::Etag(etag.to_string());
+        }
+    }
+    if let Some(last_modified) = last_modified {
+        if if_range_yields_partial(client, url, last_modified).await {
+            return Validator::LastModified(last_modified.to_string());
+        }
+    }
+    Validator::Disabled
+}
+
+async fn if_range_yields_partial(client: &Client, url: &str, value: &str) -> bool {
+    match client
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .header(IF_RANGE, value)
+        .send()
+        .await
+    {
+        Ok(response) => {
+            let partial = response.status() == StatusCode::PARTIAL_CONTENT;
+            // 退回 200 时正文是整份文件，读都不读，直接断开。
+            drop(response);
+            partial
+        }
+        Err(_) => false,
+    }
 }
 
 fn server_status(status: StatusCode, detail: &str) -> String {
@@ -142,47 +186,6 @@ async fn short_error_text(mut response: Response) -> String {
     collapsed.chars().take(120).collect()
 }
 
-async fn range_get(client: &Client, url: &str) -> Result<Response, String> {
-    client
-        .get(url)
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .map_err(|err| format!("无法连接：{err}"))
-}
-
-async fn discard_body(mut response: Response) -> Result<(), String> {
-    while response
-        .chunk()
-        .await
-        .map_err(|err| format!("无法连接：{err}"))?
-        .is_some()
-    {}
-    Ok(())
-}
-
-fn accepts_ranges(status: StatusCode, headers: &HeaderMap) -> bool {
-    header_has_bytes(headers) || status == StatusCode::PARTIAL_CONTENT
-}
-
-fn header_has_bytes(headers: &HeaderMap) -> bool {
-    headers
-        .get(ACCEPT_RANGES)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("bytes"))
-}
-
-fn total_bytes(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
-    let length = header_u64(headers, CONTENT_LENGTH);
-    let range_total = content_range_total(headers);
-    // 206 的 Content-Length 只是切片长度，文件总长在 Content-Range 的 / 后面。
-    if status == StatusCode::PARTIAL_CONTENT {
-        range_total.or(length)
-    } else {
-        length.or(range_total)
-    }
-}
-
 fn content_range_total(headers: &HeaderMap) -> Option<u64> {
     let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
     let rest = value.trim().strip_prefix("bytes ")?;
@@ -204,10 +207,15 @@ fn header_text(headers: &HeaderMap, name: HeaderName) -> Option<String> {
         .map(str::to_string)
 }
 
-fn raw_filename(headers: &HeaderMap, url: &str) -> String {
+fn disposition_name(headers: &HeaderMap) -> Option<String> {
     header_text(headers, CONTENT_DISPOSITION)
         .and_then(|value| disposition_filename(&value))
         .filter(|name| !name.is_empty())
+}
+
+fn raw_filename(headers: &HeaderMap, head: Option<&HeaderMap>, url: &str) -> String {
+    disposition_name(headers)
+        .or_else(|| head.and_then(disposition_name))
         .or_else(|| url_filename(url))
         .unwrap_or_default()
 }

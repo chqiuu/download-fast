@@ -16,7 +16,8 @@ use uuid::Uuid;
 use crate::filename::allocate_paths;
 pub use crate::model::TaskSnapshot;
 use crate::model::{
-    connection_count, plan_pieces, split_largest_remainder, Task, TaskStatus, MAX_ACTIVE_TASKS,
+    connection_count, plan_pieces, split_largest_remainder, Task, TaskStatus, Validator,
+    MAX_ACTIVE_TASKS,
 };
 use crate::probe::{fresh_http_client, http_client, probe};
 use crate::store::{load_tasks, save_tasks};
@@ -95,7 +96,7 @@ struct PieceView {
     start: u64,
     end: Option<u64>,
     received: u64,
-    etag: Option<String>,
+    validator: Validator,
     status: TaskStatus,
     total_bytes: Option<u64>,
 }
@@ -120,6 +121,9 @@ enum DlError {
     Net(String),
     Disk(String),
     SegmentMismatch,
+    /// 校验器被服务器拒绝（`If-Range` 不匹配退回 200）。
+    /// 先把校验器降级重试，别急着判成文件已变化。
+    ValidatorRejected,
 }
 
 impl Engine {
@@ -467,7 +471,7 @@ async fn handle_add(shared: &Shared, url: String) -> Result<TaskSnapshot, String
             status: TaskStatus::Queued,
             error: None,
             total_bytes: found.total_bytes,
-            etag: found.etag,
+            validator: found.validator,
             created_at_ms: now_ms(),
             pieces: plan_pieces(found.total_bytes, found.accept_ranges),
             accept_ranges: Some(found.accept_ranges),
@@ -998,7 +1002,10 @@ async fn download_worker(
                     fresh = true;
                     let after = piece_received(&shared, &id, assignment.index).await;
                     if after > before {
+                        // 这条连接虽然慢，但确实推进了。换条连接接着要剩下的部分，
+                        // 不累计失败次数——否则大文件尾部的慢速区间会把整个任务判死。
                         stalls_without_progress = 0;
+                        net_failures = 0;
                     } else {
                         stalls_without_progress += 1;
                         if stalls_without_progress >= 3 {
@@ -1014,6 +1021,15 @@ async fn download_worker(
                 Err(DlError::SegmentMismatch) => {
                     cancel.cancel();
                     return Err(DlError::SegmentMismatch);
+                }
+                Err(DlError::ValidatorRejected) => {
+                    // 服务器不接受这个 If-Range 校验器。降级成不发 If-Range 再试，
+                    // 不去动已下载的数据。
+                    if !downgrade_validator(&shared, &id).await {
+                        cancel.cancel();
+                        return Err(DlError::SegmentMismatch);
+                    }
+                    fresh = true;
                 }
                 Err(DlError::Net(msg)) => {
                     if cancel.is_cancelled() {
@@ -1052,9 +1068,31 @@ async fn claim_piece(shared: &Shared, id: &str, next: &Mutex<usize>) -> Option<A
             });
         }
     }
+    // 已认领的分片都跑完了，手里没活了。把在途的最大剩余段切开，认领后半段：
+    // 这样空闲连接不会干等着，能帮着一起啃任务尾声的慢速分段。
+    // 游标推到末尾，避免下一个 worker 重复认领刚切出来的这一片。
     let index = split_largest_remainder(&mut task.pieces, *cursor)?;
     *cursor = task.pieces.len();
     Some(Assignment { index, fresh: true })
+}
+
+/// 把任务的续传校验器降级为「不发 If-Range」。
+///
+/// 探测阶段已经验证过这个校验器能拿到 206，走到这里说明服务器行为变了，
+/// 再退到 Last-Modified 也是同样的赌，不如直接不发 If-Range：
+/// 分段请求照常，只是少一层「文件是否变化」的保护。
+/// 返回 false 表示本来就没在用校验器。
+async fn downgrade_validator(shared: &Shared, id: &str) -> bool {
+    let mut state = shared.lock().await;
+    let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) else {
+        return false;
+    };
+    if task.validator == Validator::Disabled {
+        return false;
+    }
+    task.validator = Validator::Disabled;
+    let _ = save_tasks(&state.state_path, &state.tasks);
+    true
 }
 
 async fn piece_received(shared: &Shared, id: &str, index: usize) -> u64 {
@@ -1176,8 +1214,8 @@ async fn transfer(
         }
         request = request.header(RANGE, format!("bytes={request_start}-{last}"));
         sent_range = true;
-        if let Some(etag) = &info.etag {
-            request = request.header(IF_RANGE, etag);
+        if let Some(value) = info.validator.header_value() {
+            request = request.header(IF_RANGE, value);
         }
     }
 
@@ -1200,6 +1238,11 @@ async fn transfer(
             (Some(end), Some(total)) if end == total
         );
         if status == StatusCode::OK && (received > 0 || info.start > 0 || !end_is_whole_file) {
+            // 服务器没按 Range 返回。若这次带了 If-Range，先怀疑是校验器不被接受，
+            // 让上层把校验器降级后重试；没带校验器还这样才是文件真的变了。
+            if info.validator != Validator::Disabled {
+                return Err(DlError::ValidatorRejected);
+            }
             cancel.cancel();
             return Err(DlError::SegmentMismatch);
         }
@@ -1220,6 +1263,10 @@ async fn transfer(
 
     let mut stream = Box::pin(response.bytes_stream());
     let mut pending = Vec::with_capacity(WRITE_CHUNK);
+    // 慢速连接的判定窗口：窗口内推进的字节数低于阈值就放弃这条连接，
+    // 让上层换一条重新要这段（换连接往往能绕开单连接限速）。
+    let mut window_start = Instant::now();
+    let mut window_bytes = 0u64;
     loop {
         let expected = match piece_expected(shared, id, index).await {
             Span::Ready(expected) => expected,
@@ -1264,6 +1311,7 @@ async fn transfer(
             }
         }
         pending.extend_from_slice(bytes);
+        window_bytes += bytes.len() as u64;
         if pending.len() >= WRITE_CHUNK {
             let expected = match piece_expected(shared, id, index).await {
                 Span::Ready(expected) => expected,
@@ -1273,6 +1321,19 @@ async fn transfer(
             pending_reaches(&mut pending, received, expected);
             received = flush_pending(shared, id, index, file, info.start, received, &mut pending)
                 .await?;
+        }
+        // 连接还活着但慢得离谱：窗口到期就主动断开，让上层换连接重试，
+        // 而不是死磕这条被限速的连接、把整个任务拖在最后几个百分点。
+        if window_start.elapsed() >= SLOW_CONNECTION_WINDOW {
+            let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
+            let bps = (window_bytes as f64 / elapsed) as u64;
+            if bps < SLOW_THRESHOLD_BPS {
+                pending_reaches(&mut pending, received, expected);
+                flush_pending(shared, id, index, file, info.start, received, &mut pending).await?;
+                return Ok(Transfer::Stalled);
+            }
+            window_start = Instant::now();
+            window_bytes = 0;
         }
     }
     let expected = match piece_expected(shared, id, index).await {
@@ -1334,7 +1395,12 @@ fn pending_reaches(pending: &mut Vec<u8>, received: u64, expected: Option<u64>) 
 }
 
 const WRITE_CHUNK: usize = 1024 * 1024;
+/// 多久收不到任何字节就认为这条连接废了，换一条重试。
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// 连接还活着、但吞吐低于这个值并持续 [`SLOW_CONNECTION_WINDOW`]，也换一条：
+/// 单个分片死磕一条被限速的连接，会让整个任务卡在最后几个百分点。
+const SLOW_THRESHOLD_BPS: u64 = 32 * 1024;
+const SLOW_CONNECTION_WINDOW: Duration = Duration::from_secs(20);
 
 async fn flush_pending(
     shared: &Shared,
@@ -1375,7 +1441,7 @@ async fn load_piece(shared: &Shared, id: &str, index: usize) -> Option<PieceView
         start: piece.start,
         end: piece.end,
         received: piece.received,
-        etag: task.etag.clone(),
+        validator: task.validator.clone(),
         status: task.status.clone(),
         total_bytes: task.total_bytes,
     })
@@ -1473,6 +1539,7 @@ async fn mark_failed(shared: &Shared, id: &str, err: DlError) {
         DlError::Net(msg) => format!("下载失败：{msg}"),
         DlError::Disk(msg) => format!("磁盘写入失败：{msg}"),
         DlError::SegmentMismatch => "服务器未按分段响应或文件已变化，请重新下载".to_string(),
+        DlError::ValidatorRejected => "服务器未按分段响应或文件已变化，请重新下载".to_string(),
     };
     let mut state = shared.lock().await;
     if state.shutting_down.load(Ordering::SeqCst) {

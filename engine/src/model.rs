@@ -1,5 +1,28 @@
 use serde::{Deserialize, Serialize};
 
+/// 续传时用来确认「文件没变」的校验器。
+///
+/// 不少服务器（尤其是带缓存代理的）对 HEAD 与 GET 返回的 ETag 并不一致，
+/// 直接拿 HEAD 的 ETag 发 `If-Range` 会被判成不匹配，服务器退回 200 全量响应。
+/// 所以探测阶段会实际试一遍，挑一个真能拿到 206 的校验器。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Validator {
+    Etag(String),
+    LastModified(String),
+    #[default]
+    Disabled,
+}
+
+impl Validator {
+    pub fn header_value(&self) -> Option<&str> {
+        match self {
+            Validator::Etag(value) | Validator::LastModified(value) => Some(value.as_str()),
+            Validator::Disabled => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Piece {
     pub start: u64,
@@ -27,7 +50,8 @@ pub struct Task {
     pub status: TaskStatus,
     pub error: Option<String>,
     pub total_bytes: Option<u64>,
-    pub etag: Option<String>,
+    #[serde(default)]
+    pub validator: Validator,
     pub created_at_ms: u64,
     pub pieces: Vec<Piece>,
     #[serde(default)]
@@ -58,7 +82,12 @@ pub const MAX_CONNECTIONS: usize = 32;
 pub const MAX_PIECES: usize = 256;
 pub const MAX_ACTIVE_TASKS: usize = 2;
 /// 在途分段剩余超过这个长度时，空闲连接才把它一分为二。
-pub const MIN_SPLIT_REMAINING: u64 = 8 * 1024 * 1024;
+///
+/// 这个值决定了任务尾声能并行到什么程度。设太大（比如 8 MiB）的话，
+/// 最后剩下几个只剩一两 MB 的慢速分段没法再切，只能单连接死磕，
+/// 大文件会长时间卡在 99%。设小一点让空闲连接也能分担尾部分段，
+/// 代价只是多几个分片记录。
+pub const MIN_SPLIT_REMAINING: u64 = 1024 * 1024;
 
 /// 从游标之前仍在下载的分段里，把剩余最多的一段从中间切开。
 /// 新段追加在末尾，返回它的下标。剩余不超过 [`MIN_SPLIT_REMAINING`] 时不切。
