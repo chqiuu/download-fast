@@ -36,7 +36,15 @@
 
 ## 🖥 桌面 GUI
 
-从 [Releases](https://github.com/chqiuu/download-fast/releases) 下载 `download-fast.app`。
+从 [Releases](https://github.com/chqiuu/download-fast/releases) 下载对应平台的安装包：
+
+| 平台 | 文件 | 说明 |
+|------|------|------|
+| Windows | `download-fast_<版本>_x64-setup.exe` | NSIS 安装包，双击安装，推荐 |
+| Windows | `download-fast_<版本>_x64_en-US.msi` | MSI 安装包，适合批量部署 |
+| macOS | `download-fast.app` | 应用包 |
+
+Windows 版需要 Windows 10 1803 及以上，并依赖系统自带的 WebView2 运行时（Win11 与多数已更新的 Win10 已内置）。安装包未做代码签名，首次运行若被 SmartScreen 拦截，点「更多信息」→「仍要运行」即可。
 
 - 粘贴链接 → 进入任务列表
 - 进度条 + 分片地图，可以看到每块分片的状态
@@ -46,8 +54,8 @@
 ### 从源码构建
 
 ```bash
-cargo tauri build
-# 产物: target/release/bundle/macos/download-fast.app
+npm install --prefix ui && npx --prefix ui tauri build
+# 产物: target/release/bundle/（Windows: msi 与 nsis；macOS: macos/download-fast.app）
 ```
 
 ---
