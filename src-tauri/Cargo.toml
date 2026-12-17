@@ -1,6 +1,6 @@
 [package]
 name = "download-fast"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "粘贴链接即可下载"
 
