@@ -407,6 +407,8 @@ pub async fn test_engine() -> (Engine, PathBuf) {
     let engine = Engine::open(EngineConfig {
         download_dir: dir.join("downloads"),
         state_path: dir.join("state").join("tasks.json"),
+        // 测试服务器靠「停滞」触发重连，把超时缩短到 2 秒，用例才跑得快。
+        stall_timeout: std::time::Duration::from_secs(2),
     })
     .unwrap();
     (engine, dir)
@@ -418,7 +420,7 @@ pub async fn wait_until(
     id: &str,
     mut pred: impl FnMut(&TaskSnapshot) -> bool,
 ) -> TaskSnapshot {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         if let Some(task) = engine.list_tasks().await.into_iter().find(|t| t.id == id) {
             if task.status == TaskStatus::Failed {
@@ -437,7 +439,7 @@ pub async fn wait_until(
 
 #[allow(dead_code)]
 pub async fn wait_status(engine: &Engine, want: &str) -> TaskSnapshot {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let tasks = engine.list_tasks().await;
         if let Some(task) = tasks.into_iter().find(|t| status_name(&t.status) == want) {

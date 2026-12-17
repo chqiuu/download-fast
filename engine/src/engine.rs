@@ -26,6 +26,19 @@ use crate::urlcheck::validate_url;
 pub struct EngineConfig {
     pub download_dir: PathBuf,
     pub state_path: PathBuf,
+    /// 连接彻底没有数据多久后判定失效并换连接。默认 [`DEFAULT_STALL_TIMEOUT`]。
+    pub stall_timeout: Duration,
+}
+
+impl EngineConfig {
+    /// 生产配置：使用默认的停滞超时。
+    pub fn new(download_dir: PathBuf, state_path: PathBuf) -> Self {
+        Self {
+            download_dir,
+            state_path,
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -68,6 +81,7 @@ struct State {
     state_path: PathBuf,
     client: reqwest::Client,
     fresh_client: reqwest::Client,
+    stall_timeout: Duration,
     cancel: CancellationToken,
     shutting_down: Arc<AtomicBool>,
     inflight: HashMap<String, Inflight>,
@@ -258,6 +272,7 @@ impl State {
             started: HashSet::new(),
             download_dir: config.download_dir,
             state_path: config.state_path,
+            stall_timeout: config.stall_timeout,
             client: http_client(),
             fresh_client: fresh_http_client(),
             cancel: CancellationToken::new(),
@@ -1070,8 +1085,9 @@ async fn claim_piece(shared: &Shared, id: &str, next: &Mutex<usize>) -> Option<A
     }
     // 已认领的分片都跑完了，手里没活了。把在途的最大剩余段切开，认领后半段：
     // 这样空闲连接不会干等着，能帮着一起啃任务尾声的慢速分段。
-    // 游标推到末尾，避免下一个 worker 重复认领刚切出来的这一片。
     let index = split_largest_remainder(&mut task.pieces, *cursor)?;
+    // 新片追加在末尾。游标推到末尾之后，下一个 worker 会从「切分」分支再切一片，
+    // 而不是重复认领这一片；本 worker 直接用返回的下标去下。
     *cursor = task.pieces.len();
     Some(Assignment { index, fresh: true })
 }
@@ -1203,6 +1219,7 @@ async fn transfer(
             state.client.clone()
         }
     };
+    let stall_timeout = shared.lock().await.stall_timeout;
     let mut request = client.get(&info.url);
     if fresh {
         request = request.header(CONNECTION, "close");
@@ -1263,10 +1280,12 @@ async fn transfer(
 
     let mut stream = Box::pin(response.bytes_stream());
     let mut pending = Vec::with_capacity(WRITE_CHUNK);
-    // 慢速连接的判定窗口：窗口内推进的字节数低于阈值就放弃这条连接，
-    // 让上层换一条重新要这段（换连接往往能绕开单连接限速）。
-    let mut window_start = Instant::now();
+    // 慢速连接的判定窗口：窗口内速度明显低于本次传输的平均速度，才放弃这条连接。
+    // 换连接只对「单连接被限速」有用；源站整体慢时换连接只会白费握手。
+    let transfer_start = Instant::now();
+    let mut window_start = transfer_start;
     let mut window_bytes = 0u64;
+    let mut total_bytes = 0u64;
     loop {
         let expected = match piece_expected(shared, id, index).await {
             Span::Ready(expected) => expected,
@@ -1280,7 +1299,7 @@ async fn transfer(
         let item = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(Transfer::Cancelled),
-            result = tokio::time::timeout(STALL_TIMEOUT, stream.next()) => result,
+            result = tokio::time::timeout(stall_timeout, stream.next()) => result,
         };
         let chunk = match item {
             Ok(Some(Ok(chunk))) => chunk,
@@ -1312,6 +1331,7 @@ async fn transfer(
         }
         pending.extend_from_slice(bytes);
         window_bytes += bytes.len() as u64;
+        total_bytes += bytes.len() as u64;
         if pending.len() >= WRITE_CHUNK {
             let expected = match piece_expected(shared, id, index).await {
                 Span::Ready(expected) => expected,
@@ -1322,12 +1342,18 @@ async fn transfer(
             received = flush_pending(shared, id, index, file, info.start, received, &mut pending)
                 .await?;
         }
-        // 连接还活着但慢得离谱：窗口到期就主动断开，让上层换连接重试，
-        // 而不是死磕这条被限速的连接、把整个任务拖在最后几个百分点。
-        if window_start.elapsed() >= SLOW_CONNECTION_WINDOW {
+        // 连接还活着但明显慢于本次传输自身的平均速度：窗口到期就主动断开换连接。
+        // 只在「比自己的平均水平还慢一大截」时才换，避免源站整体慢时越换越糟。
+        // 需要已经跑过至少两个窗口才有可信基准，否则慢连接会被自己的慢速当成正常。
+        if window_start.elapsed() >= SLOW_CONNECTION_WINDOW
+            && transfer_start.elapsed() >= SLOW_CONNECTION_WINDOW * 2
+        {
             let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
-            let bps = (window_bytes as f64 / elapsed) as u64;
-            if bps < SLOW_THRESHOLD_BPS {
+            let window_bps = (window_bytes as f64 / elapsed) as u64;
+            let overall = transfer_start.elapsed().as_secs_f64().max(0.001);
+            let avg_bps = (total_bytes as f64 / overall) as u64;
+            let too_slow = avg_bps > 0 && window_bps < avg_bps * SLOW_RATIO_PERCENT / 100;
+            if too_slow {
                 pending_reaches(&mut pending, received, expected);
                 flush_pending(shared, id, index, file, info.start, received, &mut pending).await?;
                 return Ok(Transfer::Stalled);
@@ -1396,11 +1422,20 @@ fn pending_reaches(pending: &mut Vec<u8>, received: u64, expected: Option<u64>) 
 
 const WRITE_CHUNK: usize = 1024 * 1024;
 /// 多久收不到任何字节就认为这条连接废了，换一条重试。
-const STALL_TIMEOUT: Duration = Duration::from_secs(15);
-/// 连接还活着、但吞吐低于这个值并持续 [`SLOW_CONNECTION_WINDOW`]，也换一条：
-/// 单个分片死磕一条被限速的连接，会让整个任务卡在最后几个百分点。
-const SLOW_THRESHOLD_BPS: u64 = 32 * 1024;
-const SLOW_CONNECTION_WINDOW: Duration = Duration::from_secs(20);
+///
+/// 这个超时管的是「彻底没有数据」，不是「慢」。慢速源站上单连接可能只有几十 KB/s，
+/// 但字节仍在陆续到达，不该被切断——换连接只会重做握手，越换越慢。
+/// 所以这个值放得比较宽松，只用来兜住真正卡死的连接。
+/// 测试里通过 `EngineConfig::stall_timeout` 缩短，避免用例等太久。
+const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+/// 慢速连接的观察窗口。窗口到期仍明显慢于任务平均水平，才换连接。
+///
+/// 这个机制只用来甩掉「单连接被限速」的情况，不能拿绝对阈值判断：
+/// 源站整体就慢的时候（实测有镜像单连接只有 60 KB/s），按绝对阈值换连接
+/// 只会不断重做握手，越换越慢。所以这里比的是任务自身的平均速度。
+const SLOW_CONNECTION_WINDOW: Duration = Duration::from_secs(30);
+/// 窗口内速度低于任务平均速度的这个比例，才算「这条连接有问题」。
+const SLOW_RATIO_PERCENT: u64 = 25;
 
 async fn flush_pending(
     shared: &Shared,

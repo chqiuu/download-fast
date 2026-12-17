@@ -25,10 +25,10 @@ fn open_engine() -> Result<Engine, StartupError> {
         dirs::download_dir().ok_or_else(|| StartupError("找不到系统下载文件夹".to_string()))?;
     let data_dir =
         dirs::data_dir().ok_or_else(|| StartupError("找不到应用数据目录".to_string()))?;
-    Engine::open(EngineConfig {
+    Engine::open(EngineConfig::new(
         download_dir,
-        state_path: data_dir.join("download-fast").join("tasks.json"),
-    })
+        data_dir.join("download-fast").join("tasks.json"),
+    ))
     .map_err(StartupError)
 }
 

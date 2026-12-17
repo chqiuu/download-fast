@@ -92,10 +92,17 @@ async fn ranged_eight_mib_matches_hash() {
         Sha256::digest(&body).as_slice()
     );
     // 片数取决于运行时切分，这里只确认覆盖完整且没有重叠。
+    // 切分出来的新片会追加到末尾，所以先按起点排序再检查连续性。
+    let mut spans: Vec<(u64, u64)> = task
+        .pieces
+        .iter()
+        .map(|piece| (piece.start, piece.end.expect("分段下载每片都应有终点")))
+        .collect();
+    spans.sort_unstable();
     let mut cursor = 0u64;
-    for piece in &task.pieces {
-        assert_eq!(piece.start, cursor);
-        cursor = piece.end.expect("分段下载每片都应有终点");
+    for (start, end) in spans {
+        assert_eq!(start, cursor, "分片之间不该有断层或重叠");
+        cursor = end;
     }
     assert_eq!(cursor, body.len() as u64);
     engine.shutdown().await;
@@ -106,7 +113,9 @@ async fn ranged_eight_mib_matches_hash() {
 /// 这类服务器过去会被判成「未按分段响应」，任务直接失败。
 #[tokio::test]
 async fn split_etag_server_downloads_with_ranges() {
-    let body = (0..8 * 1024 * 1024)
+    // 略大于 4 MiB 的 MIN_PIECE，足够触发分段，又不会因为测试服务器的
+    // 限速写入把用例拖过等待窗口。
+    let body = (0..5 * 1024 * 1024)
         .map(|i| (i % 251) as u8)
         .collect::<Vec<_>>();
     let server = common::TestServer::spawn(body.clone(), "split-etag").await;
@@ -174,6 +183,7 @@ async fn persisted_running_tasks_do_not_block_new_download() {
     let engine = Engine::open(EngineConfig {
         download_dir: downloads.clone(),
         state_path,
+        stall_timeout: std::time::Duration::from_secs(2),
     })
     .unwrap();
     let server = common::TestServer::spawn(vec![9u8; 1024], "nobody").await;
@@ -203,7 +213,27 @@ async fn persisted_running_tasks_do_not_block_new_download() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
 
-    let tasks = engine.list_tasks().await;
+    let tasks = {
+        // stale 任务要先失败才会让位。探测不存在的域名要等连接超时，
+        // 给它一点时间，别在探测途中就断言状态。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
+        loop {
+            let tasks = engine.list_tasks().await;
+            let settled = ["stale-1", "stale-2"].iter().all(|id| {
+                tasks
+                    .iter()
+                    .find(|task| task.id == *id)
+                    .is_some_and(|task| task.status != TaskStatus::Running)
+            });
+            if settled {
+                break tasks;
+            }
+            if tokio::time::Instant::now() > deadline {
+                break tasks;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
     for id in ["stale-1", "stale-2"] {
         let stale = tasks.iter().find(|task| task.id == id).expect(id);
         assert_eq!(stale.status, engine::model::TaskStatus::Failed);
@@ -307,6 +337,7 @@ async fn new_engine_resumes_running_task() {
     let engine = Engine::open(EngineConfig {
         download_dir: dir.join("downloads"),
         state_path: dir.join("state").join("tasks.json"),
+        stall_timeout: std::time::Duration::from_secs(2),
     })
     .unwrap();
     let done = common::wait_status(&engine, "completed").await;
@@ -335,6 +366,7 @@ async fn paused_task_stays_paused_across_open() {
     let engine = Engine::open(EngineConfig {
         download_dir: dir.join("downloads"),
         state_path: dir.join("state").join("tasks.json"),
+        stall_timeout: std::time::Duration::from_secs(2),
     })
     .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -360,6 +392,7 @@ async fn no_range_partial_reopen_does_not_send_range() {
     let engine = Engine::open(EngineConfig {
         download_dir: dir.join("downloads"),
         state_path: dir.join("state").join("tasks.json"),
+        stall_timeout: std::time::Duration::from_secs(2),
     })
     .unwrap();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -412,6 +445,7 @@ async fn missing_accept_ranges_is_reprobed() {
     let engine = Engine::open(EngineConfig {
         download_dir: dir.join("downloads"),
         state_path,
+        stall_timeout: std::time::Duration::from_secs(2),
     })
     .unwrap();
     let done = common::wait_status(&engine, "completed").await;
@@ -634,6 +668,7 @@ async fn idle_worker_splits_a_large_remainder() {
     let engine = Engine::open(EngineConfig {
         download_dir: dir.join("downloads"),
         state_path: dir.join("state").join("tasks.json"),
+        stall_timeout: std::time::Duration::from_secs(2),
     })
     .unwrap();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);

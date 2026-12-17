@@ -82,10 +82,7 @@ async fn main() {
     }
     let state_path = download_dir.join(".dfast-state.json");
 
-    let engine = match Engine::open(EngineConfig {
-        download_dir: download_dir.clone(),
-        state_path,
-    }) {
+    let engine = match Engine::open(EngineConfig::new(download_dir.clone(), state_path)) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("引擎启动失败: {e}");
