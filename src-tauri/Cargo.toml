@@ -2,7 +2,7 @@
 name = "download-fast"
 version = "1.0.0"
 edition = "2021"
-description = "粘贴链接即可下载"
+description = "穿云梭 Dartline：粘贴链接即可并行下载"
 
 [lib]
 name = "download_fast_lib"

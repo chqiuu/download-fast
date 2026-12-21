@@ -1,4 +1,4 @@
-//! dfast — download-fast 的命令行入口
+//! dfast — 穿云梭 Dartline（download-fast）的命令行入口
 //!
 //! 复用 engine 的 16 连接分片下载能力，供脚本/终端使用。
 //!
@@ -59,8 +59,15 @@ async fn main() {
                 return;
             }
             "--help" | "-h" => {
+                println!("穿云梭 Dartline · dfast — 多连接并行下载");
+                println!();
                 println!("用法: dfast [--dir <目录>] <URL> [URL...]");
                 println!("      dfast --list");
+                println!();
+                println!("选项:");
+                println!("  -d, --dir <目录>  指定下载目录（默认为 ~/Downloads）");
+                println!("  -l, --list        列出状态文件中的任务");
+                println!("  -h, --help        显示本帮助");
                 return;
             }
             other => {

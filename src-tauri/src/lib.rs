@@ -25,6 +25,8 @@ fn open_engine() -> Result<Engine, StartupError> {
         dirs::download_dir().ok_or_else(|| StartupError("找不到系统下载文件夹".to_string()))?;
     let data_dir =
         dirs::data_dir().ok_or_else(|| StartupError("找不到应用数据目录".to_string()))?;
+    // 数据目录沿用 download-fast 这个内部标识，不随中文名「穿云梭」变化：
+    // 改名会让老用户的 tasks.json 变成孤儿文件，正在续传的任务全部丢失。
     Engine::open(EngineConfig::new(
         download_dir,
         data_dir.join("download-fast").join("tasks.json"),
