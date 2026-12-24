@@ -1,8 +1,8 @@
 [package]
 name = "download-fast"
-version = "1.1.0"
+version = "1.1.2"
 edition = "2021"
-description = "穿云梭 Dartline：粘贴链接即可并行下载"
+description = "Dartline: fast parallel HTTP/HTTPS download manager"
 
 [lib]
 name = "download_fast_lib"
@@ -13,7 +13,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 dirs = "6"
-engine = { version = "1.1.0", path = "../engine" }
+engine = { version = "1.1.2", path = "../engine" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2", "socks"] }
 serde = { version = "1", features = ["derive"] }

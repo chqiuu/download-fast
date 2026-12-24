@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "穿云梭 Dartline 下载接管",
   "short_name": "穿云梭",
-  "version": "1.1.0",
+  "version": "1.1.2",
   "description": "把浏览器中的链接、图片、媒体地址与当前页面交给本地穿云梭下载。",
   "minimum_chrome_version": "102",
   "permissions": ["contextMenus", "storage", "activeTab", "clipboardRead"],

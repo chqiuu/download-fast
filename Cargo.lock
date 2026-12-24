@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "download-fast"
-version = "1.1.0"
+version = "1.1.2"
 dependencies = [
  "dirs 6.0.0",
  "engine",
@@ -948,7 +948,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "1.1.0"
+version = "1.1.2"
 dependencies = [
  "aes",
  "async-trait",

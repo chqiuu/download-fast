@@ -27,7 +27,7 @@ import {
   type View,
 } from "./tasks.ts";
 
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.1.2";
 const REPO_URL = "https://github.com/chqiuu/download-fast";
 const RELEASES_URL = `${REPO_URL}/releases`;
 const STATUS_TEXT: Record<Task["status"], string> = {

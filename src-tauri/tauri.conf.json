@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "穿云梭",
+  "productName": "Dartline",
   "mainBinaryName": "download-fast",
-  "version": "1.1.0",
+  "version": "1.1.2",
   "identifier": "com.download-fast.app",
   "build": {
     "beforeDevCommand": "npm run dev --prefix ../ui",
@@ -48,10 +48,12 @@
     "windows": {
       "nsis": {
         "installerIcon": "icons/icon.ico",
-        "uninstallerIcon": "icons/icon.ico"
+        "uninstallerIcon": "icons/icon.ico",
+        "languages": ["English"],
+        "displayLanguageSelector": false
       },
       "wix": {
-        "language": "zh-CN",
+        "language": "en-US",
         "upgradeCode": "57004428-b155-5e09-bb40-754e44c625b1"
       }
     }

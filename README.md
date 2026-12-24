@@ -67,9 +67,11 @@
 
 | 平台 | 文件 | 说明 |
 |------|------|------|
-| Windows | `穿云梭_<版本>_x64-setup.exe` | NSIS 安装包，双击安装，推荐 |
-| Windows | `穿云梭_<版本>_x64_zh-CN.msi` | MSI 安装包，适合批量部署 |
+| Windows | `Dartline_<版本>_x64-setup.exe` | NSIS 安装包，双击安装，推荐 |
+| Windows | `Dartline_<版本>_x64_en-US.msi` | MSI 安装包，适合批量部署 |
 | macOS | `穿云梭.app` | 应用包 |
+
+Windows 安装包使用英文文件名和英文安装界面，默认安装到英文目录 `C:\Program Files\Dartline`（MSI），避免中文安装路径导致路径识别问题。应用内界面保留中文。
 
 Windows 版需要 Windows 10 1803 及以上，并依赖系统自带的 WebView2 运行时（Win11 与多数已更新的 Win10 已内置）。安装包未做代码签名，首次运行若被 SmartScreen 拦截，点「更多信息」→「仍要运行」即可。
 
@@ -246,6 +248,7 @@ download-fast/          # 仓库名与英文代号保持不变
 cargo test --manifest-path engine/Cargo.toml   # 引擎单元与本地 HTTP 集成测试
 cargo test --manifest-path src-tauri/Cargo.toml bridge::tests  # 宿主桥协议、鉴权、头转发与真实下载
 node --test ui/src/*.test.ts                   # 前端纯函数测试（Node 22+ 类型擦除）
+node tools/check-acl.mjs                       # 检查 Tauri 命令、AppManifest 与窗口 ACL 权限一致
 cd ui && npm run build                         # 构建前端静态资源（Vite）
 for file in extension/*.js; do node --check "$file"; done
 ```
