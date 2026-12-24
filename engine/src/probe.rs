@@ -5,7 +5,7 @@ use reqwest::header::{
     LAST_MODIFIED, RANGE,
 };
 use reqwest::redirect::Policy;
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, Proxy, Response, StatusCode};
 
 use crate::filename::sanitize_filename;
 use crate::model::{Validator, MAX_CONNECTIONS};
@@ -20,18 +20,26 @@ pub struct Probe {
 }
 
 pub fn http_client() -> Client {
-    build_client(MAX_CONNECTIONS)
+    build_client(MAX_CONNECTIONS, None, &HeaderMap::new())
 }
 
 /// 不复用空闲连接。卡住重试和切出来的新段用它，避免拿到刚才那条变慢的连接。
 pub fn fresh_http_client() -> Client {
-    build_client(0)
+    build_client(0, None, &HeaderMap::new())
 }
 
-fn build_client(idle_per_host: usize) -> Client {
-    Client::builder()
+/// Build a client with an optional explicit proxy and default headers. When
+/// `proxy` is `None`/empty, environment proxies are ignored so behaviour is
+/// predictable and loopback requests never accidentally pass through a proxy.
+pub fn configured_client(proxy: Option<&str>, headers: &HeaderMap, idle_per_host: usize) -> Client {
+    build_client(idle_per_host, proxy, headers)
+}
+
+fn build_client(idle_per_host: usize, proxy: Option<&str>, headers: &HeaderMap) -> Client {
+    let mut builder = Client::builder()
         .redirect(Policy::limited(10))
         .connect_timeout(Duration::from_secs(15))
+        .no_proxy()
         .no_gzip()
         .no_brotli()
         .no_deflate()
@@ -39,16 +47,28 @@ fn build_client(idle_per_host: usize) -> Client {
         // 大文件分段下载用多条 HTTP/1.1 连接。HTTP/2 会把这些请求复用到同一条 TCP 上，速度上不去。
         .http1_only()
         .tcp_nodelay(true)
-        .pool_max_idle_per_host(idle_per_host)
-        .build()
-        .expect("构建 HTTP 客户端失败")
+        .default_headers(headers.clone())
+        .pool_max_idle_per_host(idle_per_host);
+    if let Some(proxy) = proxy.filter(|value| !value.trim().is_empty()) {
+        let parsed = Proxy::all(proxy).expect("代理地址已在设置校验阶段确认有效");
+        builder = builder.proxy(parsed);
+    }
+    builder.build().expect("构建 HTTP 客户端失败")
 }
 
 pub async fn probe(client: &Client, url: &str) -> Result<Probe, String> {
+    probe_with_headers(client, url, &HeaderMap::new()).await
+}
+
+pub async fn probe_with_headers(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+) -> Result<Probe, String> {
     // HEAD 只用来补元数据。能否分段、续传用哪个校验器，一律以 GET 的 206 响应为准：
     // 有些反向代理（带 X-Accel 的 nginx 之类）对 HEAD 与 GET 返回的 ETag 并不相同，
     // 只信 HEAD 会得出错误结论。
-    let head = match client.head(url).send().await {
+    let head = match client.head(url).headers(headers.clone()).send().await {
         Ok(response) if response.status().is_success() => Some(response),
         _ => None,
     };
@@ -56,6 +76,7 @@ pub async fn probe(client: &Client, url: &str) -> Result<Probe, String> {
 
     let ranged = client
         .get(url)
+        .headers(headers.clone())
         .header(RANGE, "bytes=0-0")
         .send()
         .await
@@ -67,21 +88,23 @@ pub async fn probe(client: &Client, url: &str) -> Result<Probe, String> {
         return Err(server_status(status, &detail));
     }
 
-    let headers = ranged.headers().clone();
+    // 响应头只用于提取校验器、文件名和长度；请求头必须保留调用方传入的认证/Cookie/Referer，
+    // 不能把响应头（Content-Range、Server 等）误当成下一次请求的请求头。
+    let response_headers = ranged.headers().clone();
     let final_url = ranged.url().to_string();
     let accept_ranges = status == StatusCode::PARTIAL_CONTENT;
     let total_bytes = if accept_ranges {
         // 206 的 Content-Length 只是切片长度，文件总长在 Content-Range 的 / 后面。
-        content_range_total(&headers)
+        content_range_total(&response_headers)
     } else {
-        header_u64(&headers, CONTENT_LENGTH)
+        header_u64(&response_headers, CONTENT_LENGTH)
     };
     // 不支持分段时这里是 200，正文可能是整个文件，直接断开连接，不要读进来。
     drop(ranged);
 
-    let etag = header_text(&headers, ETAG);
+    let etag = header_text(&response_headers, ETAG);
     let head_etag = head_headers.as_ref().and_then(|map| header_text(map, ETAG));
-    let last_modified = header_text(&headers, LAST_MODIFIED);
+    let last_modified = header_text(&response_headers, LAST_MODIFIED);
     let validator = if accept_ranges {
         pick_validator(
             client,
@@ -89,6 +112,7 @@ pub async fn probe(client: &Client, url: &str) -> Result<Probe, String> {
             etag.as_deref(),
             head_etag.as_deref(),
             last_modified.as_deref(),
+            headers,
         )
         .await
     } else {
@@ -96,7 +120,7 @@ pub async fn probe(client: &Client, url: &str) -> Result<Probe, String> {
     };
 
     let filename = sanitize_filename(&raw_filename(
-        &headers,
+        &response_headers,
         head_headers.as_ref(),
         &final_url,
     ));
@@ -116,26 +140,33 @@ async fn pick_validator(
     etag: Option<&str>,
     head_etag: Option<&str>,
     last_modified: Option<&str>,
+    headers: &HeaderMap,
 ) -> Validator {
     if let Some(etag) = etag {
         // HEAD 与 GET 的 ETag 不同，说明这个服务器按请求方法改写 ETag，
         // 拿它发 If-Range 一定退回 200，跳过，省一次请求。
         let stable = head_etag.is_none_or(|head| head == etag);
-        if stable && if_range_yields_partial(client, url, etag).await {
+        if stable && if_range_yields_partial(client, url, etag, headers).await {
             return Validator::Etag(etag.to_string());
         }
     }
     if let Some(last_modified) = last_modified {
-        if if_range_yields_partial(client, url, last_modified).await {
+        if if_range_yields_partial(client, url, last_modified, headers).await {
             return Validator::LastModified(last_modified.to_string());
         }
     }
     Validator::Disabled
 }
 
-async fn if_range_yields_partial(client: &Client, url: &str, value: &str) -> bool {
+async fn if_range_yields_partial(
+    client: &Client,
+    url: &str,
+    value: &str,
+    headers: &HeaderMap,
+) -> bool {
     match client
         .get(url)
+        .headers(headers.clone())
         .header(RANGE, "bytes=0-0")
         .header(IF_RANGE, value)
         .send()
@@ -299,5 +330,74 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderValue, COOKIE, REFERER};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn probe_keeps_request_headers_and_never_echoes_response_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_captured = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                server_captured.lock().unwrap().push(request.clone());
+                let response = if request.starts_with("HEAD ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 32\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/32\r\nContent-Length: 1\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\na".to_string()
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(COOKIE, HeaderValue::from_static("session=test-cookie"));
+        request_headers.insert(
+            REFERER,
+            HeaderValue::from_static("https://example.com/article"),
+        );
+        let client = configured_client(None, &request_headers, 0);
+        let found = probe_with_headers(
+            &client,
+            &format!("http://{address}/fixture.bin"),
+            &request_headers,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert!(found.accept_ranges);
+        assert_eq!(found.total_bytes, Some(32));
+        assert_eq!(found.validator, Validator::Etag("\"v1\"".into()));
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            let lower = request.to_ascii_lowercase();
+            assert!(lower.contains("cookie: session=test-cookie"), "{request}");
+            assert!(
+                lower.contains("referer: https://example.com/article"),
+                "{request}"
+            );
+            assert!(
+                !lower.contains("\r\ncontent-range:"),
+                "响应头泄露进请求：{request}"
+            );
+            assert!(
+                !lower.contains("\r\nserver:"),
+                "响应头泄露进请求：{request}"
+            );
+        }
     }
 }

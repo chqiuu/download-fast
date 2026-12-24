@@ -1,6 +1,10 @@
 pub mod engine;
 pub mod filename;
+pub mod hls;
 pub mod model;
 pub mod probe;
+pub mod provider;
+pub mod ratelimit;
+pub mod settings;
 pub mod store;
 pub mod urlcheck;

@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "穿云梭 Dartline 下载接管",
+  "short_name": "穿云梭",
+  "version": "1.1.0",
+  "description": "把浏览器中的链接、图片、媒体地址与当前页面交给本地穿云梭下载。",
+  "minimum_chrome_version": "102",
+  "permissions": ["contextMenus", "storage", "activeTab", "clipboardRead"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "穿云梭 · 下载接管",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "32": "icons/icon32.png",
+      "64": "icons/icon64.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "32": "icons/icon32.png",
+    "64": "icons/icon64.png",
+    "128": "icons/icon128.png"
+  }
+}

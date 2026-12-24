@@ -40,6 +40,10 @@ pub enum TaskStatus {
     Failed,
 }
 
+fn default_provider() -> String {
+    "http-range".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -56,6 +60,34 @@ pub struct Task {
     pub pieces: Vec<Piece>,
     #[serde(default)]
     pub accept_ranges: Option<bool>,
+    /// Wall-clock completion time, used for the history view.
+    #[serde(default)]
+    pub completed_at_ms: Option<u64>,
+    /// Per-task speed cap in bytes/sec; zero means use only the global limit.
+    #[serde(default)]
+    pub speed_limit_bps: u64,
+    /// Headers sent to the origin server (Referer, Cookie, User-Agent, ...).
+    /// They are persisted with the task because they may be needed on resume.
+    #[serde(default)]
+    pub request_headers: std::collections::BTreeMap<String, String>,
+    /// Automatic network retries already used by this task.
+    #[serde(default)]
+    pub auto_retries: u32,
+    /// Whether the last failure is eligible for automatic retry after restart.
+    #[serde(default)]
+    pub last_failure_retryable: bool,
+    /// Wall-clock time at which a failed task should be resumed automatically.
+    #[serde(default)]
+    pub auto_retry_at_ms: Option<u64>,
+    /// Engine-selected download provider: `http-range` (including migrated
+    /// tasks) or `hls`.
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    /// HLS VOD segment counters. None/0 for ordinary HTTP Range tasks.
+    #[serde(default)]
+    pub hls_segments_total: Option<u32>,
+    #[serde(default)]
+    pub hls_segments_completed: u32,
 }
 
 impl Task {
@@ -75,6 +107,14 @@ pub struct TaskSnapshot {
     pub bytes_received: u64,
     pub speed_bps: u64,
     pub pieces: Vec<Piece>,
+    pub final_path: String,
+    pub completed_at_ms: Option<u64>,
+    pub speed_limit_bps: u64,
+    pub auto_retry_at_ms: Option<u64>,
+    pub auto_retries: u32,
+    pub provider: String,
+    pub hls_segments_total: Option<u32>,
+    pub hls_segments_completed: u32,
 }
 
 pub const MIN_PIECE: u64 = 4 * 1024 * 1024;

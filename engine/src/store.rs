@@ -42,7 +42,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scratch() -> std::path::PathBuf {
-        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("download-fast-store-{n}"));
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -66,6 +69,15 @@ mod tests {
                 received: 4,
             }],
             accept_ranges: Some(true),
+            completed_at_ms: None,
+            speed_limit_bps: 0,
+            request_headers: Default::default(),
+            auto_retries: 0,
+            last_failure_retryable: false,
+            auto_retry_at_ms: None,
+            provider: "http-range".into(),
+            hls_segments_total: None,
+            hls_segments_completed: 0,
         }
     }
 

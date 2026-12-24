@@ -14,9 +14,12 @@ export interface TaskView {
 }
 
 export function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return "0 B";
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n < 1024 * 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  return `${(n / 1024 / 1024 / 1024 / 1024).toFixed(2)} TB`;
 }
 
 export function formatSpeed(bps: number): string {
@@ -57,5 +60,6 @@ export function barWidth(task: TaskView): string | null {
   if (task.total_bytes == null) return null;
   if (task.status === "completed") return "100%";
   if (task.total_bytes === 0) return "0%";
-  return `${Math.floor((task.bytes_received / task.total_bytes) * 100)}%`;
+  const pct = Math.min(100, Math.max(0, Math.floor((task.bytes_received / task.total_bytes) * 100)));
+  return `${pct}%`;
 }

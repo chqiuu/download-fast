@@ -329,12 +329,7 @@ fn ranged(body: &[u8], range: Option<&str>) -> Vec<u8> {
 
 /// `if_range_ok` 为 false 时，只要请求带了 If-Range 就退回 200 全量响应，
 /// 用来模拟不接受校验器的服务器。
-fn ranged_with_etag(
-    body: &[u8],
-    range: Option<&str>,
-    etag: &str,
-    if_range_ok: bool,
-) -> Vec<u8> {
+fn ranged_with_etag(body: &[u8], range: Option<&str>, etag: &str, if_range_ok: bool) -> Vec<u8> {
     ranged_with_if_range(body, range, etag, if_range_ok, true)
 }
 
@@ -377,9 +372,8 @@ fn ranged_with_if_range(
 
 #[allow(dead_code)]
 fn full_with_etag(body: &[u8], ranges: bool, etag: &str) -> Vec<u8> {
-    let mut extra = format!(
-        "Content-Disposition: attachment; filename=\"demo.bin\"\r\nETag: {etag}\r\n"
-    );
+    let mut extra =
+        format!("Content-Disposition: attachment; filename=\"demo.bin\"\r\nETag: {etag}\r\n");
     if ranges {
         extra.push_str("Accept-Ranges: bytes\r\n");
     }
@@ -442,14 +436,17 @@ pub async fn wait_status(engine: &Engine, want: &str) -> TaskSnapshot {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let tasks = engine.list_tasks().await;
-        if let Some(task) = tasks.into_iter().find(|t| status_name(&t.status) == want) {
-            if want != "failed" && task.status == TaskStatus::Failed {
-                panic!("任务失败: {:?}", task.error);
+        if want != "failed" {
+            if let Some(failed) = tasks.iter().find(|t| t.status == TaskStatus::Failed) {
+                panic!("任务失败: {:?}", failed.error);
             }
-            return task;
+        }
+        if let Some(task) = tasks.iter().find(|t| status_name(&t.status) == want) {
+            return task.clone();
         }
         if tokio::time::Instant::now() > deadline {
-            panic!("等待状态 {want} 超时");
+            // 保留超时瞬间的任务/分段快照，避免并发区间调度回归只能看到一句超时。
+            panic!("等待状态 {want} 超时；未完成的快照: {tasks:#?}");
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

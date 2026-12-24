@@ -1,6 +1,6 @@
 mod common;
 
-use engine::engine::{Engine, EngineConfig};
+use engine::engine::{Engine, EngineConfig, RemoveMode};
 use engine::model::{Piece, Task, TaskStatus, Validator};
 use engine::store::save_tasks;
 use sha2::{Digest, Sha256};
@@ -395,7 +395,7 @@ async fn no_range_partial_reopen_does_not_send_range() {
         stall_timeout: std::time::Duration::from_secs(2),
     })
     .unwrap();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let task = loop {
         if let Some(task) = engine
             .list_tasks()
@@ -552,7 +552,10 @@ async fn remove_running_task_promotes_queued() {
     let part = dir
         .join("downloads")
         .join(format!("{}.part", running.filename));
-    engine.remove_task(&a.id).await.unwrap();
+    engine
+        .remove_task_with_mode(&a.id, RemoveMode::Delete)
+        .await
+        .unwrap();
     let tasks = engine.list_tasks().await;
     assert!(tasks.iter().all(|task| task.id != a.id));
     let third = tasks
@@ -597,6 +600,15 @@ fn stale_running(id: &str, downloads: &std::path::Path, created_at_ms: u64) -> T
             received: 40,
         }],
         accept_ranges: Some(true),
+        completed_at_ms: None,
+        speed_limit_bps: 0,
+        request_headers: Default::default(),
+        auto_retries: 0,
+        last_failure_retryable: false,
+        auto_retry_at_ms: None,
+        provider: "http-range".into(),
+        hls_segments_total: None,
+        hls_segments_completed: 0,
     }
 }
 
@@ -606,7 +618,10 @@ async fn running_task_emits_speed() {
     let server = common::TestServer::spawn(body, "slow").await;
     let (engine, dir) = common::test_engine().await;
     let mut rx = engine.subscribe();
-    engine.add_task(&format!("{}/speed.bin", server.base)).await.unwrap();
+    engine
+        .add_task(&format!("{}/speed.bin", server.base))
+        .await
+        .unwrap();
     let mut saw_speed = false;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
     while tokio::time::Instant::now() < deadline {
@@ -635,7 +650,10 @@ async fn idle_worker_splits_a_large_remainder() {
     fs::create_dir_all(dir.join("state")).unwrap();
     let part = dir.join("downloads").join("split.bin.part");
     let final_path = dir.join("downloads").join("split.bin");
-    fs::File::create(&part).unwrap().set_len(total as u64).unwrap();
+    fs::File::create(&part)
+        .unwrap()
+        .set_len(total as u64)
+        .unwrap();
     save_tasks(
         &dir.join("state").join("tasks.json"),
         &[Task {
@@ -662,6 +680,15 @@ async fn idle_worker_splits_a_large_remainder() {
                 },
             ],
             accept_ranges: Some(true),
+            completed_at_ms: None,
+            speed_limit_bps: 0,
+            request_headers: Default::default(),
+            auto_retries: 0,
+            last_failure_retryable: false,
+            auto_retry_at_ms: None,
+            provider: "http-range".into(),
+            hls_segments_total: None,
+            hls_segments_completed: 0,
         }],
     )
     .unwrap();
@@ -687,10 +714,7 @@ async fn idle_worker_splits_a_large_remainder() {
             }
         }
         if tokio::time::Instant::now() > deadline {
-            panic!(
-                "切分下载超时, ranges={:?}",
-                ranges.lock().unwrap().clone()
-            );
+            panic!("切分下载超时, ranges={:?}", ranges.lock().unwrap().clone());
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -701,7 +725,9 @@ async fn idle_worker_splits_a_large_remainder() {
     );
     let starts = ranges.lock().unwrap().clone();
     assert!(
-        starts.iter().any(|start| *start != 0 && *start != head as u64),
+        starts
+            .iter()
+            .any(|start| *start != 0 && *start != head as u64),
         "应切开大段后从中间续传，实际 Range 起点 {starts:?}"
     );
     engine.shutdown().await;

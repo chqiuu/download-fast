@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>穿云梭 · 下载接管</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="hero">
+        <div class="hero-glow"></div>
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        </div>
+        <div class="hero-copy">
+          <div class="kicker">DARTLINE BRIDGE</div>
+          <h1>穿云梭下载接管</h1>
+        </div>
+        <div class="conn-chip" id="conn-chip" title="桥接连接状态"><i></i><span id="conn-text">未检查</span></div>
+      </header>
+
+      <main>
+        <form id="send-form" novalidate>
+          <div class="field">
+            <label for="url">下载链接</label>
+            <div class="url-wrap">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></svg>
+              <input id="url" name="url" type="url" inputmode="url" placeholder="粘贴 HTTP / HTTPS 链接" autocomplete="off" spellcheck="false" />
+              <button id="paste" type="button" title="从剪贴板粘贴">粘贴</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="filename">保存文件名 <span>可选</span></label>
+            <input id="filename" name="filename" type="text" placeholder="留空由穿云梭自动识别" autocomplete="off" spellcheck="false" />
+          </div>
+          <button id="send" type="submit" class="primary">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+            <span id="send-label">交给穿云梭下载</span>
+          </button>
+        </form>
+
+        <div id="status" class="status hidden" role="status" aria-live="polite"></div>
+
+        <details class="config">
+          <summary>
+            <span class="summary-left">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v6M15 3v6M6 9h12v3a6 6 0 0 1-12 0V9ZM12 18v3"/></svg>
+              桥接连接设置
+            </span>
+            <span id="config-summary" class="summary-value">127.0.0.1:17860</span>
+            <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4"/></svg>
+          </summary>
+          <div class="config-body">
+            <div class="config-grid">
+              <div class="field">
+                <label for="port">端口</label>
+                <input id="port" name="port" type="number" min="1024" max="65535" step="1" inputmode="numeric" />
+              </div>
+              <div class="field token-field">
+                <label for="token">访问令牌</label>
+                <div class="token-wrap">
+                  <input id="token" name="token" type="password" placeholder="在桌面端「浏览器接管」页复制" autocomplete="off" spellcheck="false" />
+                  <button id="toggle-token" type="button" aria-label="显示令牌" title="显示令牌">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div class="config-foot">
+              <span>令牌仅保存在本机浏览器存储中，用于访问 127.0.0.1。</span>
+              <button id="check" type="button">检查连接</button>
+            </div>
+          </div>
+        </details>
+      </main>
+
+      <footer>
+        <span class="tip-icon"><i></i></span>
+        <span>也可以在网页上<strong>右键链接、图片或媒体</strong>，选择「使用穿云梭下载」。</span>
+      </footer>
+    </div>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
